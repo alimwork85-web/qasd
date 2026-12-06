@@ -4,6 +4,34 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 ---
 
+## v0.10.0 — 2026-12-06
+
+### بالعربية
+
+**آلة حسابية داخل البحث:** اكتب العملية في نافذة Alt+Q (مثل `15% * 80` أو `200 + 10%` أو `٢٠٠ + ١٠٪`) فيظهر الناتج أعلى النتائج، وEnter أو Ctrl+1 ينسخه. تدعم `+ - * / % ^` والأقواس والإشارات والكسور والأرقام العربية، وتترك التواريخ مثل `2026-11-16` وأرقام الهاتف بلا حساب إلا بعد `=` أو بمسافات حول الشرطة.
+
+**إعدادات Windows:** ابحث عن 55 صفحة من إعدادات ويندوز بالعربية أو الإنجليزية أو بلغة الكيبورد الخطأ، مثل «الشاشة» أو display. تظهر نتيجتان على الأكثر، بعد التطبيقات والملفات التي تفتحها كثيراً، وEnter يفتح الصفحة.
+
+**تشغيل سريع وكمسؤول:** Ctrl+1 إلى Ctrl+9 يشغّل النتيجة الأولى إلى التاسعة (وينسخ نتيجة الحاسبة). وCtrl+Shift+Enter، أو «تشغيل كمسؤول» في القائمة، يشغّل التطبيق أو الملف التنفيذي بصلاحيات المدير.
+
+**سحب النافذة وتعدد الشاشات:** اسحب نافذة Alt+Q من أي مساحة فارغة لتغيير موقعها، ويُحفظ الموقع تلقائياً بين الجلسات مع خيار «إعادة للمنتصف» في قائمة الزر الأيمن أو أيقونة شريط المهام، وتُقيَّد النافذة داخل حدود الشاشة بسلاسة عند اختلاف الـ DPI بين الشاشات.
+
+## English
+
+**Inline calculator:** type an expression in Alt+Q (`15% * 80`, `200 + 10%`, `٢٠٠ + ١٠٪`) and the result shows as the first row; Enter or Ctrl+1 copies it. It handles `+ - * / % ^`, brackets, signs, decimals and Arabic-Indic digits, and leaves dates like `2026-11-16` and phone numbers alone unless prefixed with `=` or spaced around the hyphen.
+
+**Windows Settings:** 55 Settings pages searchable in Arabic, English, or the wrong keyboard layout («الشاشة», display). At most two show, ranked below apps and the files you open often; Enter opens the page.
+
+**Quick launch and run as administrator:** Ctrl+1..Ctrl+9 opens the 1st..9th result (copying the calculator's result). Ctrl+Shift+Enter, or "Run as administrator" in the context menu, starts the selected app or executable elevated.
+
+**Draggable window & multi-monitor clamping:** drag the Alt+Q window from any empty area to reposition it; its position is remembered across sessions with a "Reset to center" option in the right-click and tray menus, clamped within the monitor's work area, with smooth DPI handoff across monitors.
+
+**Update:** unzip and run `install.cmd`.
+
+Developer / المطوّر: **Ali Alhumedi**
+
+---
+
 ## v0.9.0 — 2026-11-16
 
 ### بالعربية

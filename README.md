@@ -70,6 +70,8 @@ Press **Alt+Q** anywhere. A search box opens over whatever you are doing, and re
 | Typing | Search by name and format (`ext:pdf`, `type:image`) |
 | ↑ ↓, PgUp, PgDn | Move through results |
 | Enter | Open the file |
+| Ctrl+1..Ctrl+9 | Open the 1st..9th result (or copy the calculator's result) |
+| Ctrl+Shift+Enter | Run the selected app or executable as administrator |
 | Ctrl+Enter | Show the file in its folder |
 | Ctrl+C | Copy its path |
 | Right-click, Menu key, or Shift+F10 | Open the file's Explorer context menu (open with, send to, copy, delete, properties, shell extensions). Shift+right-click shows the extended menu. |
@@ -84,6 +86,9 @@ Press **Alt+Q** anywhere. A search box opens over whatever you are doing, and re
 **Other behavior:**
 
 - Each result shows its size and date. A folder's size is the total of everything inside it, summed from the index, so no disk access is needed.
+- Inline calculator: type an expression (`15% * 80`, `200 + 10%`, `٢٠٠ + ١٠٪`) and press Enter or Ctrl+1 to copy the result; dates and phone numbers are ignored unless prefixed with `=` or spaced around `-`.
+- Windows Settings: 55 `ms-settings:` pages searchable in Arabic, English, or the wrong keyboard layout.
+- Draggable window that remembers its position (right-click an empty area or the tray icon to reset to center) and stays clamped inside the monitor's work area across multi-monitor DPI setups.
 - Files you open rank higher in future searches.
 - The app lives in the system tray. Right-click the tray icon to start with Windows or quit.
 - It is plain Win32, so it opens instantly and uses a few MB of memory.
@@ -291,9 +296,12 @@ Short version: open an issue for bugs and ideas, run `cargo fmt` and `cargo test
 
 **نافذة البحث:** اضغط **Alt+Q** في أي مكان واكتب اسم الملف، فتظهر النتائج أثناء الكتابة.
 
-- **Enter** يفتح الملف، و**Ctrl+Enter** يفتح مجلده، و**Ctrl+C** ينسخ مساره، و**Esc** يغلق النافذة.
+- **Enter** يفتح الملف، و**Ctrl+1..Ctrl+9** يفتح النتيجة الأولى إلى التاسعة، و**Ctrl+Shift+Enter** (أو «تشغيل كمسؤول» في القائمة) يشغّل التطبيق أو الملف التنفيذي بصلاحيات المدير، و**Ctrl+Enter** يفتح مجلده، و**Ctrl+C** ينسخ مساره، و**Esc** يغلق النافذة.
 - النقر بالزر الأيمن على أي نتيجة يعرض قائمة الملف نفسها التي تظهر في المستكشف.
 - اسحب أي نتيجة وأفلتها في برنامج آخر.
+- **آلة حسابية مدمجة:** اكتب عملية مثل `15% * 80` أو `٢٠٠ + ١٠٪` لنسخ الناتج فوراً بـ Enter أو Ctrl+1 (مع تجاهل التواريخ وأرقام الهاتف).
+- **إعدادات Windows:** ابحث عن 55 صفحة من إعدادات ويندوز بالعربية أو الإنجليزية أو بلغة الكيبورد الخطأ (مثل «الشاشة» أو `display`).
+- **سحب النافذة وتعدد الشاشات:** اسحب النافذة من أي مساحة فارغة لحفظ موقعها، مع خيار «إعادة للمنتصف» في القائمة، وتقييدها داخل حدود الشاشة بسلاسة عبر الشاشات.
 - **Ctrl+P** يُظهر لوحة المعاينة أو يخفيها.
 - عندما يكون مربع البحث فارغاً تظهر عمليات البحث السابقة.
 
