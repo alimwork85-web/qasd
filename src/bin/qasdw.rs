@@ -14,7 +14,7 @@
 use qasd::pipe::Conn;
 use qasd::sys;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -59,6 +59,7 @@ const CMD_SHOW: usize = 100;
 const CMD_EXIT: usize = 101;
 const CMD_STARTUP: usize = 102;
 const CMD_SETTINGS: usize = 103;
+const CMD_RESET_POS: usize = 104;
 const VK_OEM_COMMA: u16 = 0xBC;
 const EM_SETCUEBANNER: u32 = 0x1501;
 /// WM_MOUSELEAVE (not in these bindings).
@@ -91,6 +92,10 @@ struct Item {
     cache: bool,
     /// An installed program (`app:`): `path` is its icon file.
     program: Option<Box<qasd::programs::Program>>,
+    /// The calculator's result: `path` is the text to copy.
+    calc: bool,
+    /// A Windows Settings page: `path` is its `ms-settings:` URI.
+    setting: Option<&'static qasd::settings::Setting>,
 }
 
 struct Answer {
@@ -288,6 +293,8 @@ struct App {
     bars_anim: Option<Instant>,
     /// The preview fading in: since when.
     preview_anim: Option<Instant>,
+    /// Saved top-left window position (`None` = centered on cursor monitor).
+    window_pos: Option<(i32, i32)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -534,11 +541,16 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                             let mut files = items(&v);
                             // An app's own Start menu shortcut would show twice.
                             files.retain(|f| !(f.name.to_lowercase().ends_with(".lnk") && found.iter().any(|x| f.name[..f.name.len() - 4].eq_ignore_ascii_case(&x.name))));
-                            a.items = found;
-                            a.items.extend(files);
+                            a.items = assemble(calc_item(&q), found, files, setting_items(&q), &q);
                         }
-                        Ok(v) => a.error = Some(v["error"].as_str().unwrap_or("error").to_string()),
-                        Err(e) => a.error = Some(e),
+                        Ok(v) => {
+                            a.error = Some(v["error"].as_str().unwrap_or("error").to_string());
+                            a.items = calc_item(&q).into_iter().chain(setting_items(&q)).collect();
+                        }
+                        Err(e) => {
+                            a.error = Some(e);
+                            a.items = calc_item(&q).into_iter().chain(setting_items(&q)).collect();
+                        }
                     }
                 }
                 a.took = t.elapsed();
@@ -557,7 +569,7 @@ fn item(path: &str, is_dir: bool) -> Item {
     let (dir, name) = (path[..cut.saturating_sub(1).max(if cut == 3 { 3 } else { 0 })].to_string(), path[cut..].to_string());
     let dir = if dir.is_empty() { path[..cut].to_string() } else { dir };
     let cache = qasd::clean::is_cache(&path);
-    Item { name: if name.is_empty() { path.clone() } else { name }, dir, path, is_dir, size: None, mtime: 0, history: false, share: 0.0, app: false, cache, program: None }
+    Item { name: if name.is_empty() { path.clone() } else { name }, dir, path, is_dir, size: None, mtime: 0, history: false, share: 0.0, app: false, cache, program: None, calc: false, setting: None }
 }
 
 /// `app: words`: the installed programs (the words narrow them).
@@ -576,7 +588,7 @@ fn program_items(progs: &[qasd::programs::Program], q: &str) -> Vec<Item> {
             let p = &progs[i];
             let dir = [p.publisher.as_str(), p.version.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("  ·  ");
             let path = p.icon.clone().or_else(|| p.location.clone()).unwrap_or_default();
-            Item { path, name: p.name.clone(), dir, is_dir: false, size: p.size, mtime: 0, history: false, share: 0.0, app: false, cache: false, program: Some(Box::new(p.clone())) }
+            Item { path, name: p.name.clone(), dir, is_dir: false, size: p.size, mtime: 0, history: false, share: 0.0, app: false, cache: false, program: Some(Box::new(p.clone())), calc: false, setting: None }
         })
         .collect()
 }
@@ -585,8 +597,105 @@ fn program_items(progs: &[qasd::programs::Program], q: &str) -> Vec<Item> {
 fn app_items(apps: &[qasd::apps::App], q: &str) -> Vec<Item> {
     qasd::apps::find(apps, q, 4)
         .into_iter()
-        .map(|x| Item { path: x.target(), name: x.name.clone(), dir: "تطبيق".into(), is_dir: false, size: None, mtime: 0, history: false, share: 0.0, app: true, cache: false, program: None })
+        .map(|x| Item { path: x.target(), name: x.name.clone(), dir: "تطبيق".into(), is_dir: false, size: None, mtime: 0, history: false, share: 0.0, app: true, cache: false, program: None, calc: false, setting: None })
         .collect()
+}
+
+/// The calculator's row: the formatted result, first in the list.
+fn calc_item(q: &str) -> Option<Item> {
+    let text = qasd::calc::result(q)?;
+    Some(Item {
+        path: text.clone(),
+        name: text,
+        dir: "نتيجة حسابية — Enter ينسخها".into(),
+        is_dir: false,
+        size: None,
+        mtime: 0,
+        history: false,
+        share: 0.0,
+        app: false,
+        cache: false,
+        program: None,
+        calc: true,
+        setting: None,
+    })
+}
+
+fn is_arabic(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
+}
+
+/// The matching Settings pages (at most two), labelled in the query's script.
+fn setting_items(q: &str) -> Vec<Item> {
+    let arabic = is_arabic(q);
+    qasd::settings::general(q)
+        .into_iter()
+        .map(|s| Item {
+            path: s.uri.to_string(),
+            name: s.label(arabic).to_string(),
+            dir: if arabic { format!("إعداد Windows  ·  {}", s.en) } else { format!("Windows Settings  ·  {}", s.ar) },
+            is_dir: false,
+            size: None,
+            mtime: 0,
+            history: false,
+            share: 0.0,
+            app: false,
+            cache: false,
+            program: None,
+            calc: false,
+            setting: Some(s),
+        })
+        .collect()
+}
+
+/// Paths in the daemon's frecency file: the files you opened lately, which
+/// Settings rows must stay below.
+fn frecency_paths() -> HashSet<Vec<u8>> {
+    let text = std::fs::read(data_dir().join("frecency")).unwrap_or_default();
+    text.split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let mut f = line.splitn(3, |&b| b == b'\t');
+            let (Some(_score), Some(_time), Some(p)) = (f.next(), f.next(), f.next()) else { return None };
+            Some(if p.first() == Some(&b'"') { serde_json::from_slice::<String>(p).ok()?.into_bytes() } else { p.to_vec() })
+        })
+        .collect()
+}
+
+/// A file whose own name is exactly what was typed outranks Settings too.
+fn exact_file(it: &Item, q: &str) -> bool {
+    let q = q.trim();
+    if q.is_empty() || q.contains(':') || q.starts_with('=') {
+        return false;
+    }
+    let q = q.to_lowercase();
+    let name = it.name.to_lowercase();
+    name == q || name.rsplit_once('.').is_some_and(|(stem, _)| stem == q)
+}
+
+/// The result list: calculator first, then apps, then the files the daemon
+/// ranked (frequent ones and exact names ahead of Settings), then at most
+/// two Settings pages, then the rest of the files. So typing a file name is
+/// never hijacked by a Settings page.
+fn assemble(calc: Option<Item>, apps: Vec<Item>, files: Vec<Item>, settings: Vec<Item>, q: &str) -> Vec<Item> {
+    let mut out = Vec::with_capacity(apps.len() + files.len() + settings.len() + 1);
+    out.extend(calc);
+    out.extend(apps);
+    if settings.is_empty() {
+        out.extend(files);
+        return out;
+    }
+    let frequent = frecency_paths();
+    let mut rest = Vec::with_capacity(files.len());
+    for f in files {
+        if exact_file(&f, q) || frequent.contains(&sys::from_user(&f.path)) {
+            out.push(f);
+        } else {
+            rest.push(f);
+        }
+    }
+    out.extend(settings);
+    out.extend(rest);
+    out
 }
 
 fn items(v: &Value) -> Vec<Item> {
@@ -776,7 +885,7 @@ fn preview_thread(rx: Receiver<(u64, String, bool, i32)>, hwnd: usize) {
 fn history_items() -> Vec<Item> {
     history::load()
         .into_iter()
-        .map(|q| Item { path: String::new(), name: q, dir: String::new(), is_dir: false, size: None, mtime: 0, history: true, share: 0.0, app: false, cache: false, program: None })
+        .map(|q| Item { path: String::new(), name: q, dir: String::new(), is_dir: false, size: None, mtime: 0, history: true, share: 0.0, app: false, cache: false, program: None, calc: false, setting: None })
         .collect()
 }
 
@@ -813,10 +922,11 @@ fn rows_shown() -> usize {
     app().items.len().min(MAX_ROWS)
 }
 
-/// The preview pane shows: wanted, and a file (not a past search) selected.
+/// The preview pane shows: wanted, and a file (not a past search, a
+/// Settings page or the calculator) selected.
 fn previewing() -> bool {
     let a = app();
-    a.preview_on && a.items.get(a.sel).is_some_and(|it| !it.history && it.program.is_none())
+    a.preview_on && a.items.get(a.sel).is_some_and(|it| !it.history && it.program.is_none() && !it.calc && it.setting.is_none())
 }
 
 fn total_width() -> i32 {
@@ -834,14 +944,48 @@ fn window_height() -> i32 {
     head() + scale(body + foot)
 }
 
-/// Size the window to its contents, keeping it centered where it is.
+fn clamp_to_work(x: i32, y: i32, w: i32, h: i32, wr: RECT) -> (i32, i32) {
+    let max_x = (wr.right - w).max(wr.left);
+    let max_y = (wr.bottom - h).max(wr.top);
+    (x.clamp(wr.left, max_x), y.clamp(wr.top, max_y))
+}
+
+fn save_window_pos(pos: Option<(i32, i32)>) {
+    app().window_pos = pos;
+    let mut cfg = qasd::config::Config::load();
+    cfg.window_pos = pos;
+    let _ = cfg.save();
+}
+
+fn reset_window_pos() {
+    save_window_pos(None);
+    let a = app();
+    if unsafe { IsWindowVisible(a.hwnd) } == 0 {
+        return;
+    }
+    let mon = unsafe { MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    unsafe { GetMonitorInfoW(mon, &mut mi) };
+    let wr = mi.rcWork;
+    let (wd, h) = (total_width(), window_height());
+    let (x, y) = clamp_to_work(wr.left + (wr.right - wr.left - wd) / 2, wr.top + (wr.bottom - wr.top) / 4, wd, h, wr);
+    unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, y, wd, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    layout();
+}
+
+/// Size the window to its contents, keeping it centered where it is (clamped to its monitor).
 fn layout() {
     let a = app();
     let mut r: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(a.hwnd, &mut r) };
+    let mon = unsafe { MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    unsafe { GetMonitorInfoW(mon, &mut mi) };
     let (wd, h) = (total_width(), window_height());
-    let x = (r.left + r.right) / 2 - wd / 2;
-    unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, r.top, wd, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    let (x, y) = clamp_to_work((r.left + r.right) / 2 - wd / 2, r.top, wd, h, mi.rcWork);
+    unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, y, wd, h, SWP_NOZORDER | SWP_NOACTIVATE) };
     let eh = scale(30);
     // (Room at the right for the preview button.)
     unsafe { MoveWindow(a.edit, scale(52), (scale(HEAD) - eh) / 2, wd - scale(52) - scale(110), eh, 1) };
@@ -907,9 +1051,18 @@ fn set_fonts(dpi: u32) {
 
 fn show() {
     let a = app();
-    let mut pt = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut pt) };
-    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let saved_mon = a.window_pos.and_then(|(px, py)| {
+        let m = unsafe { MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONULL) };
+        if m.is_null() { None } else { Some((m, px, py)) }
+    });
+    let mon = match saved_mon {
+        Some((m, _, _)) => m,
+        None => {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe { GetCursorPos(&mut pt) };
+            unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
+        }
+    };
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     unsafe { GetMonitorInfoW(mon, &mut mi) };
@@ -923,13 +1076,16 @@ fn show() {
     }
     let wr = mi.rcWork;
     let width = total_width();
-    let x = wr.left + (wr.right - wr.left - width) / 2;
-    let y = wr.top + (wr.bottom - wr.top) / 4;
+    let height = window_height();
+    let (x, y) = match saved_mon {
+        Some((_, px, py)) => clamp_to_work(px, py, width, height, wr),
+        None => clamp_to_work(wr.left + (wr.right - wr.left - width) / 2, wr.top + (wr.bottom - wr.top) / 4, width, height, wr),
+    };
     let moving = motion_on();
     unsafe {
         // Coming in: from transparent, 6px above where it lands.
         SetLayeredWindowAttributes(a.hwnd, 0, if moving { 0 } else { 255 }, LWA_ALPHA);
-        SetWindowPos(a.hwnd, HWND_TOPMOST, x, y - if moving { scale(6) } else { 0 }, width, window_height(), SWP_SHOWWINDOW);
+        SetWindowPos(a.hwnd, HWND_TOPMOST, x, y - if moving { scale(6) } else { 0 }, width, height, SWP_SHOWWINDOW);
     }
     if moving {
         a.show_anim = Some((Instant::now(), y));
@@ -1083,7 +1239,7 @@ fn on_results(mut ans: Box<Answer>) {
         request_preview();
         return;
     }
-    match ans.error {
+    match ans.error.take() {
         Some(e) => {
             // The very first index is still being built: try again shortly.
             if e.contains("index") || e.contains("listed") {
@@ -1092,7 +1248,9 @@ fn on_results(mut ans: Box<Answer>) {
             } else {
                 a.status = e;
             }
-            a.items.clear();
+            // The local calculator and Settings rows still work while the
+            // index is unavailable.
+            a.items = ans.items;
         }
         None if a.query.trim().is_empty() => {
             a.items = history_items();
@@ -1229,6 +1387,26 @@ fn open(i: usize, reveal: bool) {
         apply_history(i);
         return;
     }
+    // The calculator's result is copied, not opened; a Settings page is
+    // opened by its URI.
+    if it.calc || it.setting.is_some() {
+        let setting = it.setting;
+        let text = it.path.clone();
+        if let Some(s) = setting {
+            if qasd::settings::open(s) {
+                history::remember(&a.query);
+                hide();
+            } else {
+                a.status = "تعذّر فتح إعدادات Windows".into();
+                unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+            }
+        } else {
+            copy_result(&text, a.hwnd);
+            history::remember(&a.query);
+            hide();
+        }
+        return;
+    }
     if a.usage.is_some() && it.is_dir && !reveal {
         open_usage(String::from_utf8_lossy(&sys::from_user(&it.path)).into_owned());
         return;
@@ -1263,14 +1441,12 @@ fn open(i: usize, reveal: bool) {
     hide();
 }
 
-fn copy_path(i: usize) {
-    let a = app();
-    let Some(it) = a.items.get(i).filter(|it| !it.history) else { return };
-    history::remember(&a.query);
-    let text: Vec<u16> = it.path.encode_utf16().chain([0]).collect();
+/// Put `text` on the clipboard as Unicode text.
+fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     unsafe {
-        if OpenClipboard(a.hwnd) == 0 {
-            return;
+        if OpenClipboard(hwnd) == 0 {
+            return false;
         }
         EmptyClipboard();
         let h = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
@@ -1282,8 +1458,80 @@ fn copy_path(i: usize) {
         }
         CloseClipboard();
     }
-    a.status = "نُسخ المسار".into();
+    true
+}
+
+/// Copy the calculator's result, saying so in the footer.
+fn copy_result(text: &str, hwnd: HWND) {
+    let a = app();
+    if copy_text(hwnd, text) {
+        a.status = "نُسخ الناتج".into();
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    }
+}
+
+fn copy_path(i: usize) {
+    let a = app();
+    let Some(it) = a.items.get(i).filter(|it| !it.history) else { return };
+    history::remember(&a.query);
+    if copy_text(a.hwnd, &it.path) {
+        let status = if it.calc {
+            "نُسخ الناتج"
+        } else if it.setting.is_some() {
+            "نُسخ عنوان الإعداد"
+        } else {
+            "نُسخ المسار"
+        };
+        a.status = status.into();
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    }
+}
+
+/// Can this result be started elevated? Apps, and executables/scripts (or
+/// shortcuts to them), yes; files and Settings pages, no.
+fn runnable(it: &Item) -> bool {
+    if it.history || it.calc || it.setting.is_some() || it.program.is_some() || it.is_dir {
+        return false;
+    }
+    if it.app {
+        return true;
+    }
+    let ext = it.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "exe" | "bat" | "cmd" | "com" | "msi" | "lnk" | "appref-ms" | "ps1")
+}
+
+/// `Ctrl+Shift+Enter` and the context menu's "Run as administrator": start
+/// the selected app/executable through `ShellExecuteW`'s `runas` verb.
+fn run_as_admin(i: usize) {
+    let a = app();
+    let Some(it) = a.items.get(i).filter(|it| runnable(*it)) else { return };
+    let target = it.path.clone();
+    let reveal = it.app;
+    let t = w(&target);
+    let verb = w("runas");
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), t.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    if r as isize <= 32 {
+        a.status = if reveal { "تعذّر تشغيل التطبيق كمسؤول".into() } else { "تعذّر التشغيل كمسؤول".into() };
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    } else {
+        history::remember(&a.query);
+        hide();
+    }
+}
+
+/// `Ctrl+1`..`Ctrl+9`: act on the 1st..9th result at once. The calculator
+/// result is copied, a Settings page opens, and a file or app opens.
+fn quick_launch(n: usize) {
+    let a = app();
+    let Some(i) = n.checked_sub(1).filter(|&i| i < a.items.len()) else { return };
+    a.sel = i;
+    ensure_visible();
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    if a.items[i].history {
+        apply_history(i);
+    } else {
+        open(i, false);
+    }
 }
 
 /// Ctrl+Backspace: delete the word before the caret (a single-line EDIT
@@ -1310,6 +1558,7 @@ fn delete_word() {
 fn key(vk: u32) -> bool {
     let a = app();
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
     match vk as u16 {
         VK_ESCAPE if a.usage.is_some() => exit_usage(),
         VK_ESCAPE => hide(),
@@ -1320,6 +1569,13 @@ fn key(vk: u32) -> bool {
                 exit_usage()
             } else {
                 usage_of_selection()
+            }
+        }
+        VK_RETURN if ctrl && shift => {
+            if a.items.get(a.sel).is_some_and(runnable) {
+                run_as_admin(a.sel);
+            } else {
+                open(a.sel, false);
             }
         }
         VK_RETURN => open(a.sel, ctrl),
@@ -1334,11 +1590,12 @@ fn key(vk: u32) -> bool {
         }
         // Delete on a result: only with nothing after the caret to delete in the box.
         VK_DELETE if a.items.get(a.sel).is_some_and(|it| it.program.is_some()) && caret_at_end() => uninstall(a.sel),
-        VK_DELETE if a.items.get(a.sel).is_some_and(|it| !it.history && !it.app) && caret_at_end() => delete_item(a.sel),
+        VK_DELETE if a.items.get(a.sel).is_some_and(|it| !it.history && !it.app && !it.calc && it.setting.is_none()) && caret_at_end() => delete_item(a.sel),
         k if ctrl && k == b'P' as u16 => toggle_preview(),
         k if ctrl && k == VK_OEM_COMMA => open_settings(),
+        k if ctrl && (0x31..=0x39).contains(&k) => quick_launch((k - 0x30) as usize),
         VK_APPS => context_menu(a.sel, None),
-        VK_F10 if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 => context_menu(a.sel, None),
+        VK_F10 if shift => context_menu(a.sel, None),
         k if ctrl && k == b'C' as u16 && !selection_in_edit() => copy_path(a.sel),
         _ => return false,
     }
@@ -1712,13 +1969,21 @@ fn paint() {
                 y += scale(row_h());
                 continue;
             }
-            let idx = icon_index(it);
-            if idx >= 0 && a.images != 0 {
-                let hi = ImageList_GetIcon(a.images, idx, ILD_NORMAL);
-                if !hi.is_null() {
-                    let s = scale(28);
-                    DrawIconEx(dc, scale(22), y + (scale(row_h()) - s) / 2, hi, s, s, 0, std::ptr::null_mut(), DI_NORMAL);
-                    DestroyIcon(hi);
+            if it.calc || it.setting.is_some() {
+                // The calculator and Settings pages have no file icon.
+                SelectObject(dc, a.fonts.glyph);
+                SetTextColor(dc, t.accent);
+                let mut gr = RECT { left: scale(22), top: y, right: scale(50), bottom: y + scale(row_h()) };
+                draw_text(dc, if it.calc { "\u{E8EF}" } else { "\u{E713}" }, &mut gr, DT_CENTER | DT_VCENTER);
+            } else {
+                let idx = icon_index(it);
+                if idx >= 0 && a.images != 0 {
+                    let hi = ImageList_GetIcon(a.images, idx, ILD_NORMAL);
+                    if !hi.is_null() {
+                        let s = scale(28);
+                        DrawIconEx(dc, scale(22), y + (scale(row_h()) - s) / 2, hi, s, s, 0, std::ptr::null_mut(), DI_NORMAL);
+                        DestroyIcon(hi);
+                    }
                 }
             }
             // Size and date at the right of the row.
@@ -1809,10 +2074,18 @@ fn paint() {
             draw_text(dc, &a.status, &mut fr, DT_RIGHT | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
             let hints: &[(&str, &str)] = if a.usage.is_some() {
                 &[("Enter", "فتح المجلد"), ("Backspace", "للأعلى"), ("Delete", "حذف"), ("Esc", "رجوع للبحث")]
+            } else if a.items.get(a.sel).is_some_and(|it| it.calc) {
+                &[("Enter", "نسخ الناتج"), ("Ctrl+1..9", "تشغيل سريع")]
+            } else if a.items.get(a.sel).is_some_and(|it| it.setting.is_some()) {
+                &[("Enter", "فتح الإعداد"), ("Ctrl+1..9", "تشغيل سريع")]
             } else if a.items.get(a.sel).is_some_and(|it| it.program.is_some()) {
                 &[("Delete", "إزالة البرنامج"), ("Enter", "مجلد التثبيت")]
             } else if a.items.get(a.sel).is_some_and(|it| it.history) {
                 &[("Enter", "للبحث"), ("Delete", "للحذف من السجل")]
+            } else if a.items.get(a.sel).is_some_and(|it| it.app) {
+                &[("Enter", "فتح"), ("Ctrl+Shift+Enter", "كمسؤول"), ("Ctrl+1..9", "تشغيل سريع")]
+            } else if a.items.get(a.sel).is_some_and(runnable) {
+                &[("Enter", "فتح"), ("Ctrl+Shift+Enter", "كمسؤول"), ("Ctrl+Enter", "المجلد"), ("Delete", "حذف")]
             } else if !a.items.is_empty() {
                 &[("Enter", "فتح"), ("Ctrl+Enter", "المجلد"), ("Ctrl+P", "المعاينة"), ("Delete", "حذف"), ("", "اسحب الملف إلى أي برنامج")]
             } else {
@@ -2023,6 +2296,10 @@ fn tray_menu() {
         AppendMenuW(m, MF_STRING, CMD_SHOW, open_label.as_ptr());
         AppendMenuW(m, MF_STRING | if starts_with_windows() { MF_CHECKED } else { 0 }, CMD_STARTUP, start.as_ptr());
         AppendMenuW(m, MF_STRING, CMD_SETTINGS, settings.as_ptr());
+        if a.window_pos.is_some() {
+            let reset = w("إعادة النافذة للمنتصف");
+            AppendMenuW(m, MF_STRING, CMD_RESET_POS, reset.as_ptr());
+        }
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(m, MF_STRING, CMD_EXIT, exit.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
@@ -2034,6 +2311,7 @@ fn tray_menu() {
             CMD_SHOW => show(),
             CMD_STARTUP => set_startup(!starts_with_windows()),
             CMD_SETTINGS => open_settings(),
+            CMD_RESET_POS => reset_window_pos(),
             CMD_EXIT => {
                 tray(false);
                 PostQuitMessage(0);
@@ -2177,7 +2455,7 @@ mod shell_menu {
 /// Drag result `i` to another program (a mail, an editor, a folder).
 fn start_drag(i: usize) {
     let a = app();
-    let Some(path) = a.items.get(i).filter(|it| !it.history && it.program.is_none()).map(|it| it.path.clone()) else { return };
+    let Some(path) = a.items.get(i).filter(|it| !it.history && it.program.is_none() && !it.calc && it.setting.is_none()).map(|it| it.path.clone()) else { return };
     // The target gets focus while dropping: don't hide meanwhile.
     a.menu_up = true;
     let took = shell_menu::drag(&path, a.hwnd);
@@ -2192,6 +2470,7 @@ const CMD_REVEAL: u32 = 1;
 const CMD_COPY_PATH: u32 = 2;
 const CMD_USAGE: u32 = 3;
 const CMD_DELETE: u32 = 4;
+const CMD_RUNAS: u32 = 5;
 
 /// What a deletion did, for the window.
 struct Deleted {
@@ -2790,6 +3069,7 @@ mod settings_win {
             removable,
             skip,
             hotkey: label.clone(),
+            window_pos: a.window_pos,
         };
         if let Err(e) = cfg.save() {
             with(|s| {
@@ -3192,7 +3472,7 @@ fn files_ar(n: u64) -> String {
 fn delete_item(i: usize) {
     use qasd::clean::Way;
     let a = app();
-    let Some(it) = a.items.get(i).filter(|it| !it.history && !it.app) else { return };
+    let Some(it) = a.items.get(i).filter(|it| !it.history && !it.app && !it.calc && it.setting.is_none()) else { return };
     let (path, name, size) = (it.path.clone(), it.name.clone(), it.size);
     let way = match qasd::clean::check(&path) {
         Ok(way) => way,
@@ -3400,6 +3680,11 @@ fn context_menu(i: usize, at: Option<POINT>) {
     let Some(it) = a.items.get(i).filter(|it| !it.history) else { return };
     let path = it.path.clone();
     let program = it.program.is_some();
+    let calc = it.calc;
+    let setting = it.setting.is_some();
+    let is_app = it.app;
+    let is_dir = it.is_dir;
+    let elevated = runnable(it);
     a.sel = i;
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
     let pt = at.unwrap_or_else(|| {
@@ -3408,6 +3693,22 @@ fn context_menu(i: usize, at: Option<POINT>) {
         unsafe { ClientToScreen(a.hwnd, &mut p) };
         p
     });
+    // The calculator and Settings rows have one action each, not a file menu.
+    if calc || setting {
+        unsafe {
+            let m = CreatePopupMenu();
+            let label = w(if calc { "نسخ الناتج" } else { "فتح الإعداد" });
+            AppendMenuW(m, MF_STRING, CMD_REVEAL as usize, label.as_ptr());
+            a.menu_up = true;
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LAYOUTRTL, pt.x, pt.y, 0, a.hwnd, std::ptr::null()) as u32;
+            a.menu_up = false;
+            DestroyMenu(m);
+            if cmd == CMD_REVEAL {
+                open(i, false);
+            }
+        }
+        return;
+    }
     if program {
         unsafe {
             let m = CreatePopupMenu();
@@ -3432,25 +3733,33 @@ fn context_menu(i: usize, at: Option<POINT>) {
         let copy = w("نسخ المسار");
         AppendMenuW(m, MF_STRING, CMD_REVEAL as usize, reveal.as_ptr());
         AppendMenuW(m, MF_STRING, CMD_COPY_PATH as usize, copy.as_ptr());
+        let mut count = 2usize;
+        if elevated {
+            let runas = w("تشغيل كمسؤول\tCtrl+Shift+Enter");
+            AppendMenuW(m, MF_STRING, CMD_RUNAS as usize, runas.as_ptr());
+            count += 1;
+        }
         let usage = w("ما الذي يشغل المساحة؟\tCtrl+U");
-        let is_dir = a.items.get(i).is_some_and(|it| it.is_dir);
         if is_dir {
             AppendMenuW(m, MF_STRING, CMD_USAGE as usize, usage.as_ptr());
+            count += 1;
         }
         let del = w("حذف…	Delete");
-        if !a.items[i].app {
+        if !is_app {
             AppendMenuW(m, MF_STRING, CMD_DELETE as usize, del.as_ptr());
+            count += 1;
         }
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         // Shift+right-click: the extended items too, as in Explorer.
         let extended = GetKeyState(VK_SHIFT as i32) < 0;
-        let shell = shell_menu::fill(&path, a.hwnd, m, if is_dir { 4 } else { 3 }, extended);
+        let shell = shell_menu::fill(&path, a.hwnd, m, (count + 1) as u32, extended);
         a.menu_up = true;
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LAYOUTRTL, pt.x, pt.y, 0, a.hwnd, std::ptr::null()) as u32;
         match cmd {
             0 => {}
             CMD_REVEAL => open(i, true),
             CMD_COPY_PATH => copy_path(i),
+            CMD_RUNAS => run_as_admin(i),
             CMD_USAGE => {
                 a.sel = i;
                 usage_of_selection();
@@ -3584,6 +3893,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         start_drag(i);
                     }
                 }
+            } else {
+                let mut before: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetWindowRect(hwnd, &mut before) };
+                a.show_anim = None;
+                unsafe {
+                    ReleaseCapture();
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                }
+                let mut after: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetWindowRect(hwnd, &mut after) };
+                if (after.left, after.top) != (before.left, before.top) {
+                    save_window_pos(Some((after.left, after.top)));
+                }
             }
             unsafe { SetFocus(a.edit) };
             0
@@ -3606,6 +3928,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut p = POINT { x, y };
                 unsafe { ClientToScreen(hwnd, &mut p) };
                 context_menu(i, Some(p));
+            } else if a.window_pos.is_some() {
+                let mut p = POINT { x, y };
+                unsafe { ClientToScreen(hwnd, &mut p) };
+                a.menu_up = true;
+                let cmd = unsafe {
+                    let m = CreatePopupMenu();
+                    let label = w("إعادة للمنتصف");
+                    AppendMenuW(m, MF_STRING, CMD_RESET_POS, label.as_ptr());
+                    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LAYOUTRTL, p.x, p.y, 0, hwnd, std::ptr::null());
+                    DestroyMenu(m);
+                    cmd
+                };
+                a.menu_up = false;
+                if cmd as usize == CMD_RESET_POS {
+                    reset_window_pos();
+                }
             }
             0
         }
@@ -3633,6 +3971,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DPICHANGED => {
             set_fonts((wp & 0xFFFF) as u32);
+            if lp != 0 {
+                let sr = unsafe { &*(lp as *const RECT) };
+                unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), sr.left, sr.top, total_width(), window_height(), SWP_NOZORDER | SWP_NOACTIVATE) };
+            }
             layout();
             0
         }
@@ -3803,6 +4145,7 @@ fn main() {
         show_anim: None,
         bars_anim: None,
         preview_anim: None,
+        window_pos: cfg.window_pos,
     });
     APP.store(Box::into_raw(app), Ordering::Relaxed);
     unsafe { SendMessageW(edit, WM_SETFONT, crate::app().fonts.input as usize, 1) };

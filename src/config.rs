@@ -19,6 +19,8 @@ pub struct Config {
     pub skip: Vec<String>,
     /// Global hotkey string (default `Alt+Q`).
     pub hotkey: String,
+    /// Saved top-left window position (`None` = centered on cursor monitor).
+    pub window_pos: Option<(i32, i32)>,
 }
 
 impl Default for Config {
@@ -29,6 +31,7 @@ impl Default for Config {
             removable: true,
             skip: Vec::new(),
             hotkey: "Alt+Q".to_string(),
+            window_pos: None,
         }
     }
 }
@@ -76,6 +79,13 @@ impl Config {
                 "hotkey" if !v.is_empty() && parse_hotkey(v).is_some() => {
                     cfg.hotkey = v.to_string();
                 }
+                "window_pos" => {
+                    if let Some((xs, ys)) = v.split_once(',')
+                        && let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>())
+                    {
+                        cfg.window_pos = Some((x, y));
+                    }
+                }
                 _ => {}
             }
         }
@@ -97,8 +107,12 @@ impl Config {
         let drives_str: String = drives.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
         let skip_str = self.skip.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(";");
         let hotkey = if parse_hotkey(&self.hotkey).is_some() { self.hotkey.as_str() } else { "Alt+Q" };
+        let pos_line = match self.window_pos {
+            Some((x, y)) => format!("window_pos={x},{y}\n"),
+            None => String::new(),
+        };
         let body = format!(
-            "preview={}\ndrives={drives_str}\nremovable={}\nskip={skip_str}\nhotkey={hotkey}\n",
+            "preview={}\ndrives={drives_str}\nremovable={}\nskip={skip_str}\nhotkey={hotkey}\n{pos_line}",
             self.preview as u8, self.removable as u8
         );
         std::fs::write(path, body)
@@ -245,6 +259,7 @@ mod tests {
         assert!(legacy.removable);
         assert!(legacy.drives.is_empty());
         assert_eq!(legacy.hotkey, "Alt+Q");
+        assert_eq!(legacy.window_pos, None);
 
         let cfg = Config {
             preview: false,
@@ -252,6 +267,7 @@ mod tests {
             removable: false,
             skip: vec![r"D:\VMs".into(), r"E:\backup".into()],
             hotkey: "Ctrl+Space".into(),
+            window_pos: Some((-1200, 150)),
         };
         cfg.save_to(&p).unwrap();
         let loaded = Config::load_from(&p);
@@ -260,6 +276,10 @@ mod tests {
         assert_eq!(loaded.removable, false);
         assert_eq!(loaded.skip, vec![r"D:\VMs", r"E:\backup"]);
         assert_eq!(loaded.hotkey, "Ctrl+Space");
+        assert_eq!(loaded.window_pos, Some((-1200, 150)));
+
+        std::fs::write(&p, "window_pos=bad\n").unwrap();
+        assert_eq!(Config::load_from(&p).window_pos, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,6 +6,7 @@
 
 pub mod alloc;
 pub mod apps;
+pub mod calc;
 pub mod clean;
 pub mod config;
 pub mod dupes;
@@ -17,6 +18,7 @@ pub mod mft;
 pub mod pipe;
 pub mod programs;
 pub mod query;
+pub mod settings;
 pub mod sys;
 pub mod usn;
 pub mod walk;
