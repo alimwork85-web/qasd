@@ -207,6 +207,10 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             engine.save();
             Ok(Reply::Value(json!({"ok": true, "scheduled": true})))
         }
+        "rebuild" => {
+            engine.rebuild();
+            Ok(Reply::Value(json!({"ok": true, "scheduled": true})))
+        }
         "open" => {
             // An editor or agent opened these: they rank higher for a while.
             let paths: Vec<&str> = match (v.get("path"), v.get("paths")) {
@@ -275,14 +279,14 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             let (mut q, sels) = parse_request(v, engine.home())?;
             let x = Extras::parse(v, &mut q, sels, op == "glob")?;
             let t = Instant::now();
-            if x.plain() {
+            if x.plain() || (q.dupes && !x.paged && x.globs.is_empty() && x.sels.is_empty() && !x.annotate && !x.hide_ignored) {
                 let found = engine.search(&q)?;
                 return Ok(Reply::Hits(found, t.elapsed().as_micros() as u64, None, false));
             }
             x.ready(cx, &q)?;
             let path = |f: &Found| qasd::sys::bytes(&f.path);
-            // Boosts reorder a fixed window, whatever the page.
-            let reranks = x.boost || x.near.is_some();
+            // Boosts reorder a fixed window, whatever the page (not for `dupe:`, which groups by score).
+            let reranks = !q.dupes && (x.boost || x.near.is_some());
             let (limit, want) = (q.limit, if reranks { x.offset.saturating_add(q.limit).max(RERANK) } else { x.offset.saturating_add(q.limit) });
             let (mut found, cut) = if x.listed() {
                 let mut all = from_git(cx, &q, &x, want.saturating_add(1));
@@ -760,7 +764,10 @@ fn parse_request(v: &Value, home: &str) -> Result<(Query, Vec<(git::Sel, bool)>)
                 continue;
             }
             if k == "limit" {
-                q.limit = val.as_u64().ok_or("limit must be a number")? as usize;
+                let n = val.as_u64().ok_or("limit must be a number")? as usize;
+                if !q.limit_set && q.dupe_groups.is_none() {
+                    q.limit = n;
+                }
             } else {
                 let s = match val {
                     Value::String(s) => s.clone(),

@@ -11,7 +11,7 @@
 
 use crate::sys;
 use rayon::Scope;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -20,8 +20,20 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 pub const NONE: u32 = u32::MAX;
 
-/// Folders never to open (from `Options::skip`).
-pub static SKIP: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+/// Folders never to open (from `Options::skip` / settings).
+static SKIP: RwLock<Vec<Vec<u8>>> = RwLock::new(Vec::new());
+
+pub fn set_skip(v: Vec<Vec<u8>>) {
+    *SKIP.write().unwrap() = v;
+}
+
+pub fn skip_list() -> Vec<Vec<u8>> {
+    SKIP.read().unwrap().clone()
+}
+
+pub fn has_skip() -> bool {
+    !SKIP.read().unwrap().is_empty()
+}
 
 /// Folders a scan was refused (access denied). Recorded only while paths
 /// are tracked, i.e. while SKIP is set.
@@ -61,8 +73,12 @@ pub fn yield_to_searches() {
     }
 }
 
+pub(crate) fn blocked_in(path: &[u8], skip: &[Vec<u8>]) -> bool {
+    skip.iter().any(|s| path.len() >= s.len() && path[..s.len()].eq_ignore_ascii_case(s) && (path.len() == s.len() || path[s.len()] == b'/'))
+}
+
 pub fn blocked(path: &[u8]) -> bool {
-    SKIP.get().is_some_and(|v| v.iter().any(|s| path.starts_with(s) && (path.len() == s.len() || path[s.len()] == b'/')))
+    blocked_in(path, &SKIP.read().unwrap())
 }
 
 pub const KIND_FILE: u8 = 0;
@@ -107,6 +123,7 @@ struct Ctx {
     out: Vec<Mutex<Vec<Listing>>>,
     /// The whole-disk crawl: counts LISTED, yields to searches.
     disk: bool,
+    skip: Vec<Vec<u8>>,
 }
 
 /// Scan `root` recursively. Listing id 0 is `root` itself. A whole drive
@@ -165,8 +182,9 @@ pub fn scan_disk(threads: usize) -> Vec<Listing> {
 
 fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
     let root = crate::live::normalize(root);
+    let skip = skip_list();
     let mut l = Listing::default();
-    let ok = !blocked(&root) && list_into(&root, &mut l);
+    let ok = !blocked_in(&root, &skip) && list_into(&root, &mut l);
     if disk {
         yield_to_searches();
     }
@@ -178,7 +196,7 @@ fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
         return vec![l];
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).start_handler(|_| crate::no_materialize()).build().unwrap();
-    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..threads + 1).map(|_| Mutex::new(Vec::new())).collect(), disk };
+    let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..threads + 1).map(|_| Mutex::new(Vec::new())).collect(), disk, skip };
     pool.scope(|s| descend(s, root, l, &ctx));
     let parts: Vec<Vec<Listing>> = ctx.out.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
@@ -205,7 +223,7 @@ fn descend<'s>(s: &Scope<'s>, path: Vec<u8>, mut l: Listing, ctx: &'s Ctx) {
         if e.kind & 3 == KIND_DIR && e.kind & FLAG_MOUNT == 0 {
             let name = &l.names[e.name_off as usize..e.name_off as usize + e.name_len as usize];
             let child = crate::live::join(&path, name);
-            if blocked(&child) {
+            if blocked_in(&child, &ctx.skip) {
                 continue;
             }
             e.child = ctx.next_id.fetch_add(1, Ordering::Relaxed);

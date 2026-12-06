@@ -85,6 +85,7 @@ struct Shared {
     /// Wakes the apply loop; an empty batch is a no-op wake-up.
     wake: Sender<Vec<fsevents::Event>>,
     save_requested: AtomicBool,
+    rebuild_requested: AtomicBool,
     /// Holding `lock`: this engine writes the index files. Another process
     /// may own them (the daemon, an app); then this one follows: it reads
     /// the saved index, keeps it live in memory, and takes over when the
@@ -218,9 +219,7 @@ impl Engine {
                 default_skip()
             }
         };
-        if !skip.is_empty() {
-            let _ = walk::SKIP.set(skip);
-        }
+        walk::set_skip(skip);
         let dir = opts.dir;
         let loading = Index::load(&dir.join("index.bin"));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -235,6 +234,7 @@ impl Engine {
             dir,
             wake: tx,
             save_requested: AtomicBool::new(false),
+            rebuild_requested: AtomicBool::new(false),
             owner: AtomicBool::new(owner),
             lock,
             stream: Mutex::new(None),
@@ -368,11 +368,13 @@ impl Engine {
     fn dupes(&self, q: &Query) -> Result<Vec<Found>, String> {
         let (cands, _) = self.s.with_names(q.scope.as_deref(), |live| search_pool().install(|| crate::dupes::candidates(live, q)))?;
         let _hold = walk::Hold::new();
-        let groups = search_pool().install(|| crate::dupes::groups(cands));
+        let max_groups = q.dupe_groups.unwrap_or(crate::dupes::MAX_GROUPS);
+        let groups = search_pool().install(|| crate::dupes::groups_limit(cands, max_groups));
+        let file_limit = if q.dupe_groups.is_some() && !q.limit_set { usize::MAX } else { q.limit };
         let mut found = Vec::new();
         for (n, g) in groups.into_iter().enumerate() {
             // Whole groups only: a group cut short would look like no copy.
-            if !found.is_empty() && found.len() + g.len() > q.limit {
+            if !found.is_empty() && found.len() + g.len() > file_limit {
                 break;
             }
             found.extend(g.into_iter().map(|c| Found { path: crate::sys::os(&c.path), kind: c.kind, size: c.size, mtime: c.mtime, score: -(n as i32) }));
@@ -390,7 +392,7 @@ impl Engine {
             removed: l.as_ref().map_or(0, |l| l.dead_count),
             event_id: l.as_ref().map_or(0, |l| l.event_id),
             index_bytes: l.as_ref().map_or(0, |l| l.base.bytes()),
-            full_disk_access: walk::SKIP.get().is_none(),
+            full_disk_access: !walk::has_skip(),
             owner: self.s.owner(),
         }
     }
@@ -403,6 +405,13 @@ impl Engine {
     /// Compact and save the name index soon (on the background thread).
     pub fn save(&self) {
         self.s.save_requested.store(true, Ordering::Relaxed);
+        let _ = self.s.wake.send(Vec::new());
+    }
+
+    /// Reload settings (`drives`, `removable`, `skip`) and rebuild the index
+    /// in the background.
+    pub fn rebuild(&self) {
+        self.s.rebuild_requested.store(true, Ordering::Relaxed);
         let _ = self.s.wake.send(Vec::new());
     }
 
@@ -517,8 +526,9 @@ const SKIPPED: &str = "skipped";
 
 fn note_skipped(dir: &Path) {
     let denied = walk::DENIED.lock().unwrap();
+    let skip = walk::skip_list();
     // (A folder listed early is listed again by the whole-disk crawl.)
-    let mut all: Vec<&Vec<u8>> = walk::SKIP.get().into_iter().flatten().chain(denied.iter()).collect();
+    let mut all: Vec<&Vec<u8>> = skip.iter().chain(denied.iter()).collect();
     all.sort();
     all.dedup();
     let mut out = Vec::new();
@@ -620,9 +630,17 @@ pub fn gated(_home: &str) -> Vec<Vec<u8>> {
     Vec::new()
 }
 
-/// Folders left out by default: none but `QASD_SKIP` (`;`-separated).
+/// Folders left out by default: `QASD_SKIP` (`;`-separated), else `settings.txt`.
 fn default_skip() -> Vec<Vec<u8>> {
-    std::env::var("QASD_SKIP").map_or_else(|_| Vec::new(), |v| v.split(';').filter(|s| !s.trim().is_empty()).map(|s| crate::sys::from_user(s.trim())).collect())
+    if let Ok(v) = std::env::var("QASD_SKIP") {
+        return v.split(';').filter(|s| !s.trim().is_empty()).map(|s| crate::sys::from_user(s.trim())).collect();
+    }
+    crate::config::Config::load()
+        .skip
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| crate::sys::from_user(s.trim()))
+        .collect()
 }
 
 /// Elevated (administrator): every folder can be listed.
@@ -652,6 +670,32 @@ fn full_build(shared: &Shared, event_id: u64) -> Index {
 /// (index builds) instead of letting malloc cache it.
 fn release_memory() {
     crate::alloc::release();
+}
+
+fn rebuild_index(shared: &Shared) {
+    let t = Instant::now();
+    walk::set_skip(default_skip());
+    walk::DENIED.lock().unwrap().clear();
+    walk::LISTED.store(0, Ordering::Relaxed);
+    let since = fsevents::current_id();
+    shared.watch(since);
+    let started = crate::query::now_secs();
+    let ls = walk::scan_disk(SCAN_THREADS);
+    let idx = Index::build(ls, since, started, shared.home.as_bytes());
+    let path = shared.dir.join("index.bin");
+    // Unmap the previous index before replacing index.bin on Windows.
+    *shared.live.write().unwrap() = None;
+    let saved = idx.save(&path);
+    if let Err(e) = &saved {
+        log(format!("save failed: {e}"));
+    }
+    note_skipped(&shared.dir);
+    let idx = if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx };
+    let n = idx.n;
+    *shared.live.write().unwrap() = Some(Live::new(idx));
+    release_memory();
+    shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
+    log(format!("rebuilt {n} entries in {:.2?}", t.elapsed()));
 }
 
 fn compact(shared: &Shared) {
@@ -795,6 +839,11 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         events.extend(rx.try_iter().flatten());
+        if shared.rebuild_requested.swap(false, Ordering::Relaxed) && shared.owner() {
+            rebuild_index(shared);
+            last_save = Instant::now();
+            continue;
+        }
         // The owner wrote the index files: a follower picks that up now
         // rather than at its next periodic check.
         let owner_wrote = events.iter().any(|e| under(&e.path, ours));

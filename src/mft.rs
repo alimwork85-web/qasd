@@ -509,7 +509,8 @@ fn build(parts: Vec<Part>, n: usize, drive: &[u8]) -> Vec<Listing> {
         }
     }
     // Walk down from the root, a listing per folder reached.
-    let blocking = crate::walk::SKIP.get().is_some_and(|v| !v.is_empty());
+    let skip = crate::walk::skip_list();
+    let blocking = !skip.is_empty();
     let mut out = Vec::new();
     let mut seen = vec![false; recs.len()];
     let mut stack: Vec<(u32, u32, Vec<u8>)> = vec![(ROOT, 0, drive.to_vec())];
@@ -526,7 +527,7 @@ fn build(parts: Vec<Part>, n: usize, drive: &[u8]) -> Vec<Listing> {
             let mut child = NONE;
             if r.kind & 3 == KIND_DIR && !seen[nm.rec as usize] {
                 let cp = if blocking { crate::live::join(&path, name) } else { Vec::new() };
-                if !(blocking && crate::walk::blocked(&cp)) {
+                if !(blocking && crate::walk::blocked_in(&cp, &skip)) {
                     seen[nm.rec as usize] = true;
                     child = next_id;
                     next_id += 1;

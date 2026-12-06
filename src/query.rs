@@ -388,10 +388,12 @@ pub struct Query {
     pub globs: Vec<Glob>,
     pub scope: Option<Vec<u8>>,
     pub size: (u64, u64),
+    pub size_set: bool,
     pub mtime: (u32, u32),
     pub name_re: Option<regex::bytes::Regex>,
     pub path_re: Option<regex::bytes::Regex>,
     pub limit: usize,
+    pub limit_set: bool,
     /// The words in other spellings: the other Unicode normalization form,
     /// if that differs (see `other_form`), and Arabic letter variants (see
     /// `arabic_forms`). `Searcher::search` looks for those too.
@@ -402,6 +404,8 @@ pub struct Query {
     pub layout: Vec<Token>,
     /// `dupe:`: only files with a copy elsewhere (see `dupes`).
     pub dupes: bool,
+    /// Maximum duplicate groups to return (`dupe:<N>` or `dupe:all`).
+    pub dupe_groups: Option<usize>,
 }
 
 pub struct Hit {
@@ -604,7 +608,10 @@ impl Query {
                 let p = v.strip_prefix('~').map_or(v.to_string(), |r| format!("{home}{r}"));
                 self.scope = Some(real_path(p).trim_end_matches('/').as_bytes().to_vec());
             }
-            "size" => self.size = range(v, parse_size)?,
+            "size" => {
+                self.size = range(v, parse_size)?;
+                self.size_set = true;
+            }
             "mtime" | "modified" => {
                 // mtime:<7d means "modified within the last 7 days".
                 let now = now_secs();
@@ -616,8 +623,24 @@ impl Query {
             }
             "re" => self.name_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
             "path" => self.path_re = Some(regex::bytes::Regex::new(&format!("(?i){v}")).map_err(|e| e.to_string())?),
-            "dupe" | "dupes" => self.dupes = true,
-            "limit" => self.limit = v.parse().map_err(|_| "bad limit")?,
+            "dupe" | "dupes" => {
+                self.dupes = true;
+                if !v.is_empty() {
+                    if v.eq_ignore_ascii_case("all") || v == "*" {
+                        self.dupe_groups = Some(usize::MAX);
+                    } else {
+                        let n: usize = v.parse().map_err(|_| "bad dupe limit")?;
+                        if n == 0 {
+                            return Err("bad dupe limit".into());
+                        }
+                        self.dupe_groups = Some(n);
+                    }
+                }
+            }
+            "limit" => {
+                self.limit = v.parse().map_err(|_| "bad limit")?;
+                self.limit_set = true;
+            }
             _ => return Ok(false),
         }
         Ok(true)
