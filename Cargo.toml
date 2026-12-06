@@ -4,7 +4,7 @@ version = "0.9.0"
 authors = ["Ali Alhumedi"]
 edition = "2024"
 license = "MIT"
-description = "Qasd: whole-disk file search for Windows by Ali Alhumedi - fuzzy names, typo tolerance, indexed content grep, disk usage (a Windows port of fsearch)"
+description = "Qasd: whole-disk file search for Windows by Ali Alhumedi - fuzzy names, typo tolerance, duplicate files, disk usage (a Windows port of fsearch)"
 repository = "https://github.com/alimwork85-web/qasd"
 
 [dependencies]

@@ -58,6 +58,8 @@ const MAX_ROWS: usize = 8;
 const CMD_SHOW: usize = 100;
 const CMD_EXIT: usize = 101;
 const CMD_STARTUP: usize = 102;
+const CMD_SETTINGS: usize = 103;
+const VK_OEM_COMMA: u16 = 0xBC;
 const EM_SETCUEBANNER: u32 = 0x1501;
 /// WM_MOUSELEAVE (not in these bindings).
 const MOUSE_LEFT: u32 = 0x02A3;
@@ -107,6 +109,7 @@ enum Job {
     /// What takes the space in a folder (index form; "/": the drives).
     Usage(u64, String),
     Opened(String),
+    Rebuild,
 }
 
 struct Theme {
@@ -264,6 +267,9 @@ struct App {
     menu_up: bool,
     /// The preview pane is wanted (Ctrl+P; remembered).
     preview_on: bool,
+    hotkey_mods: u32,
+    hotkey_vk: u32,
+    hotkey_label: String,
     /// What it shows now, and where previews are asked for.
     preview: Option<Preview>,
     previews: Sender<(u64, String, bool, i32)>,
@@ -473,6 +479,9 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
             Job::Opened(p) => {
                 let _ = ask(&json!({"op": "open", "path": p}));
             }
+            Job::Rebuild => {
+                let _ = ask(&json!({"op": "rebuild"}));
+            }
             Job::Usage(seq, path) => {
                 let t = Instant::now();
                 let mut a = Answer { seq, items: Vec::new(), error: None, took: Duration::ZERO, usage: None };
@@ -588,7 +597,7 @@ fn items(v: &Value) -> Vec<Item> {
         it.mtime = h["mtime"].as_u64().unwrap_or(0) as u32;
         out.push(it);
     }
-    out.truncate(LIMIT * 3);
+    out.truncate(2000);
     out
 }
 
@@ -875,16 +884,12 @@ fn on_preview(p: Box<Preview>) {
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
 }
 
-/// Settings kept next to the index: `preview=0|1`.
-fn load_settings() -> bool {
-    std::fs::read_to_string(data_dir().join("settings.txt")).map_or(true, |s| !s.lines().any(|l| l.trim() == "preview=0"))
-}
-
 fn toggle_preview() {
     let a = app();
     a.preview_on = !a.preview_on;
-    let _ = std::fs::write(data_dir().join("settings.txt"), format!("preview={}
-", a.preview_on as u8));
+    let mut cfg = qasd::config::Config::load();
+    cfg.preview = a.preview_on;
+    let _ = cfg.save();
     layout();
     request_preview();
 }
@@ -1331,6 +1336,7 @@ fn key(vk: u32) -> bool {
         VK_DELETE if a.items.get(a.sel).is_some_and(|it| it.program.is_some()) && caret_at_end() => uninstall(a.sel),
         VK_DELETE if a.items.get(a.sel).is_some_and(|it| !it.history && !it.app) && caret_at_end() => delete_item(a.sel),
         k if ctrl && k == b'P' as u16 => toggle_preview(),
+        k if ctrl && k == VK_OEM_COMMA => open_settings(),
         VK_APPS => context_menu(a.sel, None),
         VK_F10 if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 => context_menu(a.sel, None),
         k if ctrl && k == b'C' as u16 && !selection_in_edit() => copy_path(a.sel),
@@ -1943,6 +1949,18 @@ fn tray_update() {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
 
+fn tray_update_tip() {
+    let a = app();
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = a.hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    let tip = w(&format!("قصد — بحث سريع ({})", a.hotkey_label));
+    nid.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
 fn tray(add: bool) {
     let a = app();
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -1952,7 +1970,7 @@ fn tray(add: bool) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = tray_glyph();
-    let tip = w("قصد — بحث سريع (Alt+Q)");
+    let tip = w(&format!("قصد — بحث سريع ({})", a.hotkey_label));
     nid.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
     unsafe { Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &nid) };
 }
@@ -1990,15 +2008,21 @@ fn set_startup(on: bool) {
     }
 }
 
+fn register_hotkey(hwnd: HWND, mods: u32, vk: u32) -> bool {
+    unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk) != 0 }
+}
+
 fn tray_menu() {
     let a = app();
     unsafe {
         let m = CreatePopupMenu();
-        let open_label = w("فتح البحث\tAlt+Q");
+        let open_label = w(&format!("فتح البحث\t{}", a.hotkey_label));
         let start = w("التشغيل مع ويندوز");
+        let settings = w("الإعدادات…");
         let exit = w("خروج");
         AppendMenuW(m, MF_STRING, CMD_SHOW, open_label.as_ptr());
         AppendMenuW(m, MF_STRING | if starts_with_windows() { MF_CHECKED } else { 0 }, CMD_STARTUP, start.as_ptr());
+        AppendMenuW(m, MF_STRING, CMD_SETTINGS, settings.as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(m, MF_STRING, CMD_EXIT, exit.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
@@ -2009,6 +2033,7 @@ fn tray_menu() {
         match cmd as usize {
             CMD_SHOW => show(),
             CMD_STARTUP => set_startup(!starts_with_windows()),
+            CMD_SETTINGS => open_settings(),
             CMD_EXIT => {
                 tray(false);
                 PostQuitMessage(0);
@@ -2431,6 +2456,719 @@ mod dialog {
             }
             WM_CLOSE => {
                 answer(if yes_no { 1 } else { 0 });
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+}
+
+fn open_settings() {
+    let a = app();
+    a.menu_up = true;
+    settings_win::run();
+    a.menu_up = false;
+}
+
+mod settings_win {
+    use super::*;
+    use std::cell::RefCell;
+
+    const CLASS: &str = "QasdSettings";
+    const W: i32 = 500;
+    const PAD: i32 = 22;
+    const ROW_H: i32 = 30;
+    const SKIP_VIS: usize = 4;
+    const BTN_H: i32 = 34;
+    const BTN_W: i32 = 96;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Hit {
+        Hotkey,
+        HotkeyReset,
+        Removable,
+        Drive(usize),
+        SkipRemove(usize),
+        AddSkip,
+        Save,
+        Cancel,
+    }
+
+    struct State {
+        hwnd: HWND,
+        drives: Vec<(qasd::sys::DriveInfo, bool)>,
+        orig_drives: Vec<char>,
+        removable: bool,
+        orig_removable: bool,
+        skip: Vec<String>,
+        orig_skip: Vec<String>,
+        skip_top: usize,
+        hotkey_mods: u32,
+        hotkey_vk: u32,
+        hotkey_label: String,
+        hotkey_unregistered: bool,
+        capturing: bool,
+        hover: Option<Hit>,
+        error: Option<String>,
+        done: bool,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+
+    fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        STATE.with(|s| s.borrow_mut().as_mut().map(f))
+    }
+
+    fn current_drives_setting(drives: &[(qasd::sys::DriveInfo, bool)]) -> Vec<char> {
+        if drives.iter().all(|(_, on)| *on) {
+            Vec::new()
+        } else {
+            drives.iter().filter(|(_, on)| *on).map(|(d, _)| d.letter).collect()
+        }
+    }
+
+    fn indexing_dirty(s: &State) -> bool {
+        current_drives_setting(&s.drives) != s.orig_drives || s.removable != s.orig_removable || s.skip != s.orig_skip
+    }
+
+    fn drive_cols(n: usize) -> usize {
+        if n > 3 { 2 } else { 1 }
+    }
+
+    fn drive_rows(n: usize) -> i32 {
+        let cols = drive_cols(n);
+        n.div_ceil(cols) as i32
+    }
+
+    fn layout_rects(s: &State) -> Vec<(Hit, RECT)> {
+        let mut out = Vec::new();
+        let wd = scale(W);
+        let left = scale(PAD);
+        let right = wd - scale(PAD);
+        let mut y = scale(PAD) + scale(34) + scale(12);
+
+        // Section 1: Hotkey
+        y += scale(24); // section label
+        let reset_w = scale(84);
+        out.push((Hit::HotkeyReset, RECT { left, top: y, right: left + reset_w, bottom: y + scale(34) }));
+        out.push((Hit::Hotkey, RECT { left: left + reset_w + scale(10), top: y, right, bottom: y + scale(34) }));
+        y += scale(34) + scale(16);
+
+        // Section 2: Drives + Removable
+        y += scale(24);
+        out.push((Hit::Removable, RECT { left, top: y, right, bottom: y + scale(ROW_H) }));
+        y += scale(ROW_H) + scale(6);
+        let cols = drive_cols(s.drives.len());
+        let col_gap = scale(12);
+        let col_w = (right - left - col_gap * (cols as i32 - 1)) / cols as i32;
+        for (i, _) in s.drives.iter().enumerate() {
+            let r = (i / cols) as i32;
+            let c = (i % cols) as i32;
+            let cr = right - c * (col_w + col_gap);
+            out.push((Hit::Drive(i), RECT { left: cr - col_w, top: y + r * scale(ROW_H), right: cr, bottom: y + (r + 1) * scale(ROW_H) }));
+        }
+        y += drive_rows(s.drives.len()).max(1) * scale(ROW_H) + scale(14);
+
+        // Section 3: Excluded folders
+        let add_w = scale(116);
+        out.push((Hit::AddSkip, RECT { left, top: y - scale(2), right: left + add_w, bottom: y + scale(26) }));
+        y += scale(30);
+        let box_h = SKIP_VIS as i32 * scale(ROW_H) + scale(8);
+        let end = (s.skip_top + SKIP_VIS).min(s.skip.len());
+        for (row_idx, i) in (s.skip_top..end).enumerate() {
+            let ry = y + scale(4) + row_idx as i32 * scale(ROW_H);
+            out.push((
+                Hit::SkipRemove(i),
+                RECT { left: left + scale(8), top: ry + scale(3), right: left + scale(32), bottom: ry + scale(ROW_H) - scale(3) },
+            ));
+        }
+        y += box_h + scale(18);
+
+        // Footer buttons (RTL: Save on right, Cancel to its left)
+        out.push((Hit::Save, RECT { left: right - scale(BTN_W), top: y, right, bottom: y + scale(BTN_H) }));
+        out.push((Hit::Cancel, RECT { left: right - 2 * scale(BTN_W) - scale(10), top: y, right: right - scale(BTN_W) - scale(10), bottom: y + scale(BTN_H) }));
+        out
+    }
+
+    fn skip_box_rect(s: &State) -> RECT {
+        let left = scale(PAD);
+        let right = scale(W) - scale(PAD);
+        let mut y = scale(PAD) + scale(34) + scale(12);
+        y += scale(24) + scale(34) + scale(16);
+        y += scale(24) + scale(ROW_H) + scale(6);
+        y += drive_rows(s.drives.len()).max(1) * scale(ROW_H) + scale(14);
+        y += scale(30);
+        let box_h = SKIP_VIS as i32 * scale(ROW_H) + scale(8);
+        RECT { left, top: y, right, bottom: y + box_h }
+    }
+
+    fn total_height(n_drives: usize) -> i32 {
+        let mut y = scale(PAD) + scale(34) + scale(12);
+        y += scale(24) + scale(34) + scale(16);
+        y += scale(24) + scale(ROW_H) + scale(6);
+        y += drive_rows(n_drives).max(1) * scale(ROW_H) + scale(14);
+        y += scale(30) + SKIP_VIS as i32 * scale(ROW_H) + scale(8) + scale(18);
+        y + scale(BTN_H) + scale(PAD)
+    }
+
+    fn pick_folder(owner: HWND) -> Option<String> {
+        use windows::Win32::Foundation::HWND as WHWND;
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+        use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+        unsafe {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+            dlg.Show(WHWND(owner)).ok()?;
+            let item = dlg.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0.cast()));
+            s
+        }
+    }
+
+    pub fn run() {
+        if with(|_| ()).is_some() {
+            return;
+        }
+        let a = app();
+        let cfg = qasd::config::Config::load();
+        let fixed: Vec<qasd::sys::DriveInfo> = qasd::sys::list_drives().into_iter().filter(|d| !d.removable).collect();
+        let drives: Vec<(qasd::sys::DriveInfo, bool)> = fixed
+            .into_iter()
+            .map(|d| {
+                let on = cfg.drives.is_empty() || cfg.drives.contains(&d.letter);
+                (d, on)
+            })
+            .collect();
+        let n_drives = drives.len();
+        let (mods, vk) = qasd::config::parse_hotkey(&cfg.hotkey).unwrap_or((a.hotkey_mods, a.hotkey_vk));
+        let label = qasd::config::format_hotkey(mods, vk).unwrap_or_else(|| a.hotkey_label.clone());
+        STATE.with(|st| {
+            *st.borrow_mut() = Some(State {
+                hwnd: std::ptr::null_mut(),
+                drives,
+                orig_drives: cfg.drives.clone(),
+                removable: cfg.removable,
+                orig_removable: cfg.removable,
+                skip: cfg.skip.clone(),
+                orig_skip: cfg.skip.clone(),
+                skip_top: 0,
+                hotkey_mods: mods,
+                hotkey_vk: vk,
+                hotkey_label: label,
+                hotkey_unregistered: false,
+                capturing: false,
+                hover: None,
+                error: None,
+                done: false,
+            });
+        });
+
+        let class = w(CLASS);
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DROPSHADOW,
+                lpfnWndProc: Some(proc_),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            RegisterClassExW(&wc);
+            let wd = scale(W);
+            let h = total_height(n_drives);
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(mon, &mut mi);
+            let wr = mi.rcWork;
+            let (x, y) = (wr.left + (wr.right - wr.left - wd) / 2, wr.top + (wr.bottom - wr.top - h) / 2);
+            let title = w("إعدادات قصد");
+            let parent_visible = IsWindowVisible(a.hwnd) != 0;
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                wd,
+                h,
+                if parent_visible { a.hwnd } else { std::ptr::null_mut() },
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                STATE.with(|s| *s.borrow_mut() = None);
+                return;
+            }
+            with(|s| s.hwnd = hwnd);
+            let round: i32 = 2;
+            DwmSetWindowAttribute(hwnd, 33, (&raw const round).cast(), 4);
+            let t = theme(a.light);
+            let dark: i32 = (!a.light) as i32;
+            DwmSetWindowAttribute(hwnd, 20, (&raw const dark).cast(), 4);
+            DwmSetWindowAttribute(hwnd, 34, (&raw const t.border).cast(), 4);
+            if parent_visible {
+                EnableWindow(a.hwnd, 0);
+            }
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            let mut msg: MSG = std::mem::zeroed();
+            while with(|s| !s.done).unwrap_or(false) && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if parent_visible {
+                EnableWindow(a.hwnd, 1);
+            }
+            DestroyWindow(hwnd);
+            if parent_visible {
+                SetForegroundWindow(a.hwnd);
+                SetFocus(a.edit);
+            }
+        }
+        // If user cancelled while hotkey was unregistered during capture, restore the active one.
+        if with(|s| s.hotkey_unregistered).unwrap_or(false) {
+            let _ = register_hotkey(a.hwnd, a.hotkey_mods, a.hotkey_vk);
+        }
+        STATE.with(|s| *s.borrow_mut() = None);
+    }
+
+    fn save_and_close() {
+        let a = app();
+        let Some((drives, removable, skip, mods, vk, label, dirty, unreg)) = with(|s| {
+            (
+                current_drives_setting(&s.drives),
+                s.removable,
+                s.skip.clone(),
+                s.hotkey_mods,
+                s.hotkey_vk,
+                s.hotkey_label.clone(),
+                indexing_dirty(s),
+                s.hotkey_unregistered,
+            )
+        }) else {
+            return;
+        };
+        if drives.is_empty() && !removable && with(|s| s.drives.iter().all(|(_, on)| !*on)).unwrap_or(false) {
+            with(|s| s.error = Some("اختر قرصاً واحداً على الأقل للفهرسة".into()));
+            with(|s| unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) });
+            return;
+        }
+        let hotkey_changed = (mods, vk) != (a.hotkey_mods, a.hotkey_vk);
+        if hotkey_changed || unreg {
+            unsafe { UnregisterHotKey(a.hwnd, HOTKEY_ID) };
+            if !register_hotkey(a.hwnd, mods, vk) {
+                let _ = register_hotkey(a.hwnd, a.hotkey_mods, a.hotkey_vk);
+                with(|s| {
+                    s.hotkey_unregistered = false;
+                    s.error = Some(format!("الاختصار {label} مستخدم من برنامج آخر"));
+                    unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+                });
+                return;
+            }
+        }
+        let cfg = qasd::config::Config {
+            preview: a.preview_on,
+            drives,
+            removable,
+            skip,
+            hotkey: label.clone(),
+        };
+        if let Err(e) = cfg.save() {
+            with(|s| {
+                s.error = Some(format!("تعذّر حفظ الإعدادات: {e}"));
+                unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+            });
+            return;
+        }
+        a.hotkey_mods = mods;
+        a.hotkey_vk = vk;
+        a.hotkey_label = label;
+        tray_update_tip();
+        if dirty {
+            let _ = a.jobs.send(Job::Rebuild);
+            if unsafe { IsWindowVisible(a.hwnd) } != 0 {
+                a.status = "جارٍ إعادة بناء الفهرس…".into();
+                unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+            }
+        }
+        with(|s| {
+            s.hotkey_unregistered = false;
+            s.done = true;
+        });
+    }
+
+    fn draw_checkbox(dc: HDC, r: &RECT, checked: bool, label: &str, hovered: bool, t: &Theme) {
+        let a = app();
+        if hovered {
+            round_fill(dc, r, t.hover, scale(8));
+        }
+        let box_sz = scale(18);
+        let bx = r.right - scale(8) - box_sz;
+        let by = (r.top + r.bottom - box_sz) / 2;
+        let box_r = RECT { left: bx, top: by, right: bx + box_sz, bottom: by + box_sz };
+        if checked {
+            round_fill(dc, &box_r, t.accent, scale(6));
+            unsafe {
+                SelectObject(dc, a.fonts.glyph_small);
+                SetTextColor(dc, if a.light { rgb(0xFFFFFF) } else { rgb(0x111214) });
+            }
+            let mut cr = box_r;
+            draw_text(dc, "\u{E73E}", &mut cr, DT_CENTER | DT_VCENTER);
+        } else {
+            round_fill(dc, &box_r, t.input, scale(6));
+            round_stroke(dc, &box_r, t.border, scale(6));
+        }
+        unsafe {
+            SelectObject(dc, a.fonts.ui);
+            SetTextColor(dc, t.text);
+        }
+        let mut tr = RECT { left: r.left + scale(8), top: r.top, right: bx - scale(10), bottom: r.bottom };
+        draw_text(dc, label, &mut tr, DT_RIGHT | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
+    }
+
+    fn paint(hwnd: HWND) {
+        let a = app();
+        let t = theme(a.light);
+        let Some((rects, skip_box, drives, removable, skip, skip_top, hotkey_label, capturing, hover, error, dirty)) = with(|s| {
+            (
+                layout_rects(s),
+                skip_box_rect(s),
+                s.drives.clone(),
+                s.removable,
+                s.skip.clone(),
+                s.skip_top,
+                s.hotkey_label.clone(),
+                s.capturing,
+                s.hover,
+                s.error.clone(),
+                indexing_dirty(s),
+            )
+        }) else {
+            return;
+        };
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let dc = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+            let old = SelectObject(dc, bmp);
+            SetBkMode(dc, TRANSPARENT as i32);
+            fill(dc, &rc, t.bg);
+
+            let left = scale(PAD);
+            let right = rc.right - scale(PAD);
+
+            // Title
+            SelectObject(dc, a.fonts.glyph);
+            SetTextColor(dc, t.accent);
+            let mut gr = RECT { left: right - scale(26), top: scale(PAD), right, bottom: scale(PAD) + scale(26) };
+            draw_text(dc, "\u{E713}", &mut gr, DT_CENTER | DT_VCENTER);
+            SelectObject(dc, a.fonts.name);
+            SetTextColor(dc, t.text);
+            let mut tr = RECT { left, top: scale(PAD), right: right - scale(34), bottom: scale(PAD) + scale(26) };
+            draw_text(dc, "إعدادات قصد", &mut tr, DT_RIGHT | DT_VCENTER | DT_RTLREADING);
+
+            // Section 1 label: Hotkey
+            let mut y = scale(PAD) + scale(34) + scale(12);
+            SelectObject(dc, a.fonts.ui);
+            SetTextColor(dc, t.sub);
+            let mut hl = RECT { left, top: y, right, bottom: y + scale(20) };
+            draw_text(dc, "اختصار فتح البحث", &mut hl, DT_RIGHT | DT_VCENTER | DT_RTLREADING);
+            y += scale(24) + scale(34) + scale(16);
+
+            // Section 2 label: Drives
+            let mut dl = RECT { left, top: y, right, bottom: y + scale(20) };
+            draw_text(dc, "الأقراص المفهرسة", &mut dl, DT_RIGHT | DT_VCENTER | DT_RTLREADING);
+            y += scale(24) + scale(ROW_H) + scale(6) + drive_rows(drives.len()).max(1) * scale(ROW_H) + scale(14);
+
+            // Section 3 label: Excluded folders
+            let mut sl = RECT { left: left + scale(126), top: y, right, bottom: y + scale(24) };
+            draw_text(dc, "المجلدات المستثناة", &mut sl, DT_RIGHT | DT_VCENTER | DT_RTLREADING);
+
+            // Excluded folders container
+            round_fill(dc, &skip_box, t.input, scale(R));
+            round_stroke(dc, &skip_box, t.border, scale(R));
+            if skip.is_empty() {
+                SelectObject(dc, a.fonts.ui);
+                SetTextColor(dc, t.sub);
+                let mut er = skip_box;
+                draw_text(dc, "لا توجد مجلدات مستثناة", &mut er, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+            } else {
+                let end = (skip_top + SKIP_VIS).min(skip.len());
+                for (row_idx, i) in (skip_top..end).enumerate() {
+                    let ry = skip_box.top + scale(4) + row_idx as i32 * scale(ROW_H);
+                    SelectObject(dc, a.fonts.sub);
+                    SetTextColor(dc, t.text);
+                    let mut pr = RECT { left: skip_box.left + scale(38), top: ry, right: skip_box.right - scale(12), bottom: ry + scale(ROW_H) };
+                    draw_text(dc, &skip[i], &mut pr, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS);
+                }
+            }
+
+            // Interactive elements
+            for (hit, r) in &rects {
+                let hovered = hover == Some(*hit);
+                match *hit {
+                    Hit::Hotkey => {
+                        round_fill(dc, r, t.input, scale(R));
+                        round_stroke(dc, r, if capturing { t.accent } else if hovered { t.sub } else { t.border }, scale(R));
+                        SelectObject(dc, a.fonts.ui);
+                        SetTextColor(dc, if capturing { t.accent } else { t.text });
+                        let txt = if capturing { "اضغط الاختصار الجديد… (Esc للإلغاء)" } else { &hotkey_label };
+                        let mut hr = *r;
+                        draw_text(dc, txt, &mut hr, DT_CENTER | DT_VCENTER | if capturing { DT_RTLREADING } else { 0 });
+                    }
+                    Hit::HotkeyReset => {
+                        round_fill(dc, r, if hovered { t.hover } else { t.chip }, scale(R));
+                        SelectObject(dc, a.fonts.ui);
+                        SetTextColor(dc, t.text);
+                        let mut rr = *r;
+                        draw_text(dc, "افتراضي", &mut rr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+                    }
+                    Hit::Removable => draw_checkbox(dc, r, removable, "فهرسة الأقراص الخارجية (USB وبطاقات الذاكرة)", hovered, &t),
+                    Hit::Drive(i) => {
+                        let (d, on) = &drives[i];
+                        let label = if d.label.is_empty() { format!("{}:\\", d.letter) } else { format!("{}:\\ ({})", d.letter, d.label) };
+                        draw_checkbox(dc, r, *on, &label, hovered, &t);
+                    }
+                    Hit::AddSkip => {
+                        round_fill(dc, r, if hovered { t.hover } else { t.chip }, scale(R));
+                        SelectObject(dc, a.fonts.ui);
+                        SetTextColor(dc, t.text);
+                        let mut ar = *r;
+                        draw_text(dc, "إضافة مجلد…", &mut ar, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+                    }
+                    Hit::SkipRemove(_) => {
+                        if hovered {
+                            round_fill(dc, r, t.hover, PILL);
+                        }
+                        SelectObject(dc, a.fonts.glyph_small);
+                        SetTextColor(dc, if hovered { t.text } else { t.sub });
+                        let mut xr = *r;
+                        draw_text(dc, "\u{E711}", &mut xr, DT_CENTER | DT_VCENTER);
+                    }
+                    Hit::Save => {
+                        round_fill(dc, r, t.accent, scale(R));
+                        SelectObject(dc, a.fonts.ui);
+                        SetTextColor(dc, if a.light { rgb(0xFFFFFF) } else { rgb(0x111214) });
+                        let mut sr = *r;
+                        draw_text(dc, "حفظ", &mut sr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+                    }
+                    Hit::Cancel => {
+                        round_fill(dc, r, if hovered { t.hover } else { t.chip }, scale(R));
+                        SelectObject(dc, a.fonts.ui);
+                        SetTextColor(dc, t.text);
+                        let mut cr = *r;
+                        draw_text(dc, "إلغاء", &mut cr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+                    }
+                }
+            }
+
+            // Footer status/error message (left of Cancel button)
+            let msg_right = right - 2 * scale(BTN_W) - scale(22);
+            let msg_top = rc.bottom - scale(PAD) - scale(BTN_H);
+            if let Some(err) = error {
+                let danger = if a.light { rgb(0xC2410C) } else { rgb(0xFDBA74) };
+                SelectObject(dc, a.fonts.sub);
+                SetTextColor(dc, danger);
+                let mut er = RECT { left, top: msg_top, right: msg_right, bottom: msg_top + scale(BTN_H) };
+                draw_text(dc, &err, &mut er, DT_RIGHT | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
+            } else if dirty {
+                SelectObject(dc, a.fonts.sub);
+                SetTextColor(dc, t.sub);
+                let mut dr = RECT { left, top: msg_top, right: msg_right, bottom: msg_top + scale(BTN_H) };
+                draw_text(dc, "سيُعاد بناء الفهرس عند الحفظ", &mut dr, DT_RIGHT | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
+            }
+
+            BitBlt(hdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let at = |lp: LPARAM| ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+        match msg {
+            WM_PAINT => {
+                paint(hwnd);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wp as u32;
+                let capturing = with(|s| s.capturing).unwrap_or(false);
+                if capturing {
+                    if vk == VK_ESCAPE as u32 {
+                        with(|s| s.capturing = false);
+                        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                        return 0;
+                    }
+                    // Ignore lone modifier keys.
+                    if matches!(vk as u16, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) {
+                        return 0;
+                    }
+                    let mut mods = 0u32;
+                    unsafe {
+                        if GetKeyState(VK_MENU as i32) < 0 {
+                            mods |= qasd::config::MOD_ALT;
+                        }
+                        if GetKeyState(VK_CONTROL as i32) < 0 {
+                            mods |= qasd::config::MOD_CONTROL;
+                        }
+                        if GetKeyState(VK_SHIFT as i32) < 0 {
+                            mods |= qasd::config::MOD_SHIFT;
+                        }
+                        if GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0 {
+                            mods |= qasd::config::MOD_WIN;
+                        }
+                    }
+                    match qasd::config::format_hotkey(mods, vk) {
+                        Some(label) => {
+                            with(|s| {
+                                s.hotkey_mods = mods;
+                                s.hotkey_vk = vk;
+                                s.hotkey_label = label;
+                                s.capturing = false;
+                                s.error = None;
+                            });
+                        }
+                        None => {
+                            with(|s| s.error = Some("استخدم Ctrl أو Alt أو Shift أو Win مع المفتاح".into()));
+                        }
+                    }
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    return 0;
+                }
+                match vk as u16 {
+                    VK_ESCAPE => {
+                        with(|s| s.done = true);
+                    }
+                    VK_RETURN => save_and_close(),
+                    _ => {}
+                }
+                0
+            }
+            WM_SYSCHAR | WM_CHAR => 0,
+            WM_MOUSEMOVE => {
+                let (x, y) = at(lp);
+                let h = with(|s| layout_rects(s).into_iter().find(|(_, r)| inside(r, x, y)).map(|(hit, _)| hit)).flatten();
+                if with(|s| std::mem::replace(&mut s.hover, h) != h).unwrap_or(false) {
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+                let changed = with(|s| {
+                    if s.skip.len() <= SKIP_VIS {
+                        return false;
+                    }
+                    let max_top = s.skip.len() - SKIP_VIS;
+                    let next = (s.skip_top as i32 - delta.signum()).clamp(0, max_top as i32) as usize;
+                    let c = next != s.skip_top;
+                    s.skip_top = next;
+                    c
+                })
+                .unwrap_or(false);
+                if changed {
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = at(lp);
+                let hit = with(|s| layout_rects(s).into_iter().find(|(_, r)| inside(r, x, y)).map(|(hit, _)| hit)).flatten();
+                if let Some(hit) = hit {
+                    match hit {
+                        Hit::Hotkey => {
+                            let a = app();
+                            let need_unreg = with(|s| !s.hotkey_unregistered).unwrap_or(false);
+                            if need_unreg {
+                                unsafe { UnregisterHotKey(a.hwnd, HOTKEY_ID) };
+                            }
+                            with(|s| {
+                                s.hotkey_unregistered = true;
+                                s.capturing = true;
+                                s.error = None;
+                            });
+                        }
+                        Hit::HotkeyReset => {
+                            with(|s| {
+                                s.hotkey_mods = qasd::config::MOD_ALT;
+                                s.hotkey_vk = b'Q' as u32;
+                                s.hotkey_label = "Alt+Q".into();
+                                s.capturing = false;
+                                s.error = None;
+                            });
+                        }
+                        Hit::Removable => {
+                            with(|s| {
+                                s.removable = !s.removable;
+                                s.error = None;
+                            });
+                        }
+                        Hit::Drive(i) => {
+                            with(|s| {
+                                if let Some((_, on)) = s.drives.get_mut(i) {
+                                    *on = !*on;
+                                }
+                                s.error = None;
+                            });
+                        }
+                        Hit::SkipRemove(i) => {
+                            with(|s| {
+                                if i < s.skip.len() {
+                                    s.skip.remove(i);
+                                    let max_top = s.skip.len().saturating_sub(SKIP_VIS);
+                                    s.skip_top = s.skip_top.min(max_top);
+                                }
+                            });
+                        }
+                        Hit::AddSkip => {
+                            if let Some(folder) = pick_folder(hwnd) {
+                                with(|s| {
+                                    if !s.skip.iter().any(|p| p.eq_ignore_ascii_case(&folder)) {
+                                        s.skip.push(folder);
+                                        s.skip_top = s.skip.len().saturating_sub(SKIP_VIS);
+                                    }
+                                });
+                            }
+                        }
+                        Hit::Save => save_and_close(),
+                        Hit::Cancel => {
+                            with(|s| s.done = true);
+                        }
+                    }
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                } else {
+                    with(|s| s.capturing = false);
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
+                0
+            }
+            WM_CLOSE => {
+                with(|s| s.done = true);
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -3027,6 +3765,9 @@ fn main() {
     let (ptx, prx) = std::sync::mpsc::channel();
     std::thread::spawn(move || preview_thread(prx, hw));
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let cfg = qasd::config::Config::load();
+    let (hotkey_mods, hotkey_vk) = qasd::config::parse_hotkey(&cfg.hotkey).unwrap_or((MOD_ALT, b'Q' as u32));
+    let hotkey_label = qasd::config::format_hotkey(hotkey_mods, hotkey_vk).unwrap_or_else(|| "Alt+Q".to_string());
     let app = Box::new(App {
         hwnd,
         edit,
@@ -3048,7 +3789,10 @@ fn main() {
         tray_icon: small,
         taskbar_created: unsafe { RegisterWindowMessageW(w("TaskbarCreated").as_ptr()) },
         menu_up: false,
-        preview_on: load_settings(),
+        preview_on: cfg.preview,
+        hotkey_mods,
+        hotkey_vk,
+        hotkey_label: hotkey_label.clone(),
         preview: None,
         previews: ptx,
         preview_seq: 0,
@@ -3067,8 +3811,8 @@ fn main() {
     // Warm the daemon (and its index) now, not on the first keystroke.
     let _ = crate::app().jobs.send(Job::Warm);
 
-    if unsafe { RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, b'Q' as u32) } == 0 {
-        let text = w("الاختصار Alt+Q مستخدم من برنامج آخر.\nيمكنك فتح البحث من أيقونة قصد في شريط المهام.");
+    if !register_hotkey(hwnd, hotkey_mods, hotkey_vk) {
+        let text = w(&format!("الاختصار {hotkey_label} مستخدم من برنامج آخر.\nيمكنك فتح البحث أو تغييره من أيقونة قصد في شريط المهام."));
         let cap = w("قصد");
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONWARNING | MB_RTLREADING | MB_RIGHT) };
     }

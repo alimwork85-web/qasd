@@ -242,33 +242,78 @@ pub fn memory_bytes() -> u64 {
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 8 << 30 } else { m.ullTotalPhys }
 }
 
-/// Drives to index, as internal roots (`/C:`): fixed ones (internal disks,
-/// most USB hard drives) and removable ones with media in them (USB sticks,
-/// memory cards). Not network shares or optical discs. `QASD_DRIVES=C,D`
-/// overrides; `QASD_NO_REMOVABLE` leaves removable ones out.
-pub fn drives() -> Vec<Vec<u8>> {
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    pub letter: char,
+    pub label: String,
+    pub removable: bool,
+}
+
+/// All fixed drives and mounted removable drives on this machine.
+pub fn list_drives() -> Vec<DriveInfo> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u8 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i) as char;
+        let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+        let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+        if kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE {
+            continue;
+        }
+        let mut label_buf = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                label_buf.as_mut_ptr(),
+                label_buf.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+        };
+        if kind == DRIVE_REMOVABLE && !ok {
+            continue;
+        }
+        let label = if ok {
+            let n = label_buf.iter().position(|&c| c == 0).unwrap_or(label_buf.len());
+            String::from_utf16_lossy(&label_buf[..n])
+        } else {
+            String::new()
+        };
+        out.push(DriveInfo { letter, label, removable: kind == DRIVE_REMOVABLE });
+    }
+    out
+}
+
+/// Drives to index, as internal roots (`/C:`): fixed ones (internal disks,
+/// most USB hard drives) and removable ones with media in them (USB sticks,
+/// memory cards). Not network shares or optical discs. `QASD_DRIVES=C,D`
+/// overrides; `QASD_NO_REMOVABLE` leaves removable ones out; otherwise
+/// `settings.txt` controls both.
+pub fn drives() -> Vec<Vec<u8>> {
     if let Ok(v) = std::env::var("QASD_DRIVES") {
         return v.split([',', ';', ' ']).filter(|s| !s.is_empty()).map(|s| format!("/{}:", &s[..1].to_ascii_uppercase()).into_bytes()).collect();
     }
-    let removable = std::env::var_os("QASD_NO_REMOVABLE").is_none();
-    let mask = unsafe { GetLogicalDrives() };
-    (0..26u8)
-        .filter(|i| mask & (1 << i) != 0)
-        .filter(|i| {
-            let root: Vec<u16> = format!("{}:\\", (b'A' + i) as char).encode_utf16().chain([0]).collect();
-            match unsafe { GetDriveTypeW(root.as_ptr()) } {
-                DRIVE_FIXED => true,
-                // A card reader with no card in it answers nothing.
-                DRIVE_REMOVABLE if removable => unsafe {
-                    GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) != 0
-                },
-                _ => false,
+    let cfg = crate::config::Config::load();
+    let removable = std::env::var_os("QASD_NO_REMOVABLE").is_none() && cfg.removable;
+    list_drives()
+        .into_iter()
+        .filter(|d| {
+            if d.removable {
+                removable
+            } else {
+                cfg.drives.is_empty() || cfg.drives.contains(&d.letter)
             }
         })
-        .map(|i| format!("/{}:", (b'A' + i) as char).into_bytes())
+        .map(|d| format!("/{}:", d.letter).into_bytes())
         .collect()
 }
 

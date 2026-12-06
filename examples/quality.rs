@@ -28,7 +28,7 @@ fn main() {
 
 fn snap(dir: &Path, home: &str) {
     let real = std::env::var("REAL_HOME").or_else(|_| std::env::var("HOME")).unwrap();
-    let _ = qasd::walk::SKIP.set(qasd::gated(&real).into_iter().chain(qasd::gated(home)).collect());
+    qasd::walk::set_skip(qasd::gated(&real).into_iter().chain(qasd::gated(home)).collect());
     let t = Instant::now();
     let ls = qasd::walk::scan(b"/", 8);
     let idx = Index::build(ls, 0, qasd::query::now_secs(), home.as_bytes());

@@ -7,6 +7,7 @@
 pub mod alloc;
 pub mod apps;
 pub mod clean;
+pub mod config;
 pub mod dupes;
 mod engine;
 mod fsevents;

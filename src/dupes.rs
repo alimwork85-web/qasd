@@ -35,10 +35,12 @@ pub struct Cand {
 }
 
 /// Files `q` names (its words and filters) that may have a copy: at least
-/// MIN_SIZE, outside SKIP, sharing their size with another.
+/// MIN_SIZE (unless `size:` was given), outside SKIP, sharing their size with another.
 pub fn candidates(live: &Live, q: &Query) -> Vec<Cand> {
     let mut q = Query { dupes: false, kind: Some(KIND_FILE), limit: MAX_FILES, ..q.clone() };
-    q.size.0 = q.size.0.max(MIN_SIZE);
+    if !q.size_set {
+        q.size.0 = q.size.0.max(MIN_SIZE);
+    }
     let mut c: Vec<Cand> = Searcher { live }
         .search(&q)
         .into_iter()
@@ -74,6 +76,11 @@ fn skipped(path: &[u8]) -> bool {
 /// first, each sorted by path; files that cannot be read (in use, or only
 /// in the cloud) are left out.
 pub fn groups(cands: Vec<Cand>) -> Vec<Vec<Cand>> {
+    groups_limit(cands, MAX_GROUPS)
+}
+
+/// Like `groups`, capped at `max_groups`.
+pub fn groups_limit(cands: Vec<Cand>, max_groups: usize) -> Vec<Vec<Cand>> {
     let by_edges = split(cands, |c| hash(c, false));
     let mut out: Vec<Vec<Cand>> = by_edges
         .into_iter()
@@ -81,7 +88,7 @@ pub fn groups(cands: Vec<Cand>) -> Vec<Vec<Cand>> {
         .flat_map(|g| if g[0].size <= 2 * EDGE { vec![g] } else { split(g, |c| hash(c, true)) })
         .collect();
     out.sort_by_key(|g| std::cmp::Reverse(g[0].size * (g.len() as u64 - 1)));
-    out.truncate(MAX_GROUPS);
+    out.truncate(max_groups);
     for g in &mut out {
         g.sort_by(|a, b| a.path.cmp(&b.path));
     }
@@ -179,5 +186,33 @@ mod tests {
         assert!(skipped(b"/C:/Users/me/AppData/Local/x/a"));
         assert!(!skipped(b"/C:/Users/me/Pictures/a.jpg"));
         assert!(!skipped(b"/D:/Projects/windows/a.bin"));
+    }
+
+    #[test]
+    fn size_filter_overrides_min_size_and_group_limit_applies() {
+        use crate::index::Index;
+        use crate::walk::{Listing, NONE, RawEnt};
+        let ent = |off, len, size| RawEnt { name_off: off, name_len: len, kind: KIND_FILE, size, mtime: 1, child: NONE };
+        let names = b"small1.txt\0small2.txt\0big1.bin\0big2.bin\0".to_vec();
+        let ents = vec![ent(0, 10, 500), ent(11, 10, 500), ent(22, 8, 2 << 20), ent(31, 8, 2 << 20)];
+        let live = Live::new(Index::build(vec![Listing { id: 0, names, ents }], 0, 0, b"/h"));
+        let q_default = Query::parse("dupe:", "/h").unwrap();
+        assert_eq!(candidates(&live, &q_default).len(), 2);
+        let q_small = Query::parse("dupe: size:>100", "/h").unwrap();
+        assert_eq!(candidates(&live, &q_small).len(), 4);
+        let q_under = Query::parse("dupe: size:<1kb", "/h").unwrap();
+        assert_eq!(candidates(&live, &q_under).len(), 2);
+
+        let dir = std::env::temp_dir().join(format!("qasd-dupes-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cands = vec![
+            cand(&dir, "a1.bin", &[1u8; 256]),
+            cand(&dir, "a2.bin", &[1u8; 256]),
+            cand(&dir, "b1.bin", &[2u8; 512]),
+            cand(&dir, "b2.bin", &[2u8; 512]),
+        ];
+        assert_eq!(groups_limit(cands, 1).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
