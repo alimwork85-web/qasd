@@ -298,6 +298,24 @@ struct App {
     bars_anim: Option<Instant>,
     /// The preview fading in: since when.
     preview_anim: Option<Instant>,
+    /// Where the selection and the list's first row are drawn (they glide to `sel`, `top`).
+    sel_glide: Glide,
+    top_glide: Glide,
+    /// The window growing or shrinking to its contents: since when, from where, to where.
+    win_t0: Option<Instant>,
+    win_from: RECT,
+    win_to: RECT,
+    /// The preview pane sliding in: since when; and whether it showed at the last layout.
+    pane_anim: Option<Instant>,
+    pane_shown: bool,
+    /// The disk usage list coming in from a side (-1: from the left, deeper; 1: from the right, up; 0: fading in).
+    list_slide: Option<(Instant, i32)>,
+    /// The side the next disk usage list comes from, set when it is asked for.
+    usage_dir: i32,
+    /// The window fading out: since when, and its opacity then.
+    hide_anim: Option<(Instant, u8)>,
+    /// A new list came in: draw it in place, without gliding from the old one.
+    snap_list: bool,
     /// Saved top-left window position (`None` = centered on cursor monitor).
     window_pos: Option<(i32, i32)>,
 }
@@ -1039,6 +1057,7 @@ fn save_window_pos(pos: Option<(i32, i32)>) {
 fn reset_window_pos() {
     save_window_pos(None);
     let a = app();
+    a.win_t0 = None;
     if unsafe { IsWindowVisible(a.hwnd) } == 0 {
         return;
     }
@@ -1063,12 +1082,42 @@ fn layout() {
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     unsafe { GetMonitorInfoW(mon, &mut mi) };
     let (wd, h) = (total_width(), window_height());
-    let (x, y) = clamp_to_work((r.left + r.right) / 2 - wd / 2, r.top, wd, h, mi.rcWork);
-    unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, y, wd, h, SWP_NOZORDER | SWP_NOACTIVATE) };
-    let eh = scale(30);
-    // (Room at the right for the preview button.)
-    unsafe { MoveWindow(a.edit, scale(52), (scale(HEAD) - eh) / 2, wd - scale(52) - scale(110), eh, 1) };
+    // Mid-way through a resize or the window coming in, aim from where it is going, not where it is drawn.
+    let base = if a.win_t0.is_some() { a.win_to } else { r };
+    let top = if a.win_t0.is_some() { a.win_to.top } else { a.show_anim.map_or(r.top, |(_, top)| top) };
+    let (x, y) = clamp_to_work((base.left + base.right) / 2 - wd / 2, top, wd, h, mi.rcWork);
+    let to = RECT { left: x, top: y, right: x + wd, bottom: y + h };
+    let visible = unsafe { IsWindowVisible(a.hwnd) } != 0;
+    if a.win_t0.is_some() && (to.left, to.right, to.bottom) == (a.win_to.left, a.win_to.right, a.win_to.bottom) {
+        // already on its way there
+    } else if visible && (r.left, r.right - r.left, r.bottom - r.top) != (x, wd, h) {
+        // A new size glides from the one drawn now (anim_tick moves the window and the box).
+        a.win_from = r;
+        a.win_to = to;
+        a.win_t0 = Some(Instant::now());
+        anim_start();
+    } else {
+        a.win_t0 = None;
+        // (while coming in, anim_tick places the top)
+        let y = if a.show_anim.is_some() { r.top } else { y };
+        unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, y, wd, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        place_edit(wd);
+    }
+    // The preview pane appearing slides in from its side.
+    let pv = previewing();
+    if pv && !a.pane_shown && visible {
+        a.pane_anim = Some(Instant::now());
+        anim_start();
+    }
+    a.pane_shown = pv;
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+}
+
+/// The search box across a window `wd` wide (room at the right for the buttons).
+fn place_edit(wd: i32) {
+    let a = app();
+    let eh = scale(30);
+    unsafe { MoveWindow(a.edit, scale(52), (scale(HEAD) - eh) / 2, wd - scale(52) - scale(110), eh, 1) };
 }
 
 /// Ask for the selected file's preview, unless it is shown already.
@@ -1099,7 +1148,7 @@ fn on_preview(p: Box<Preview>) {
     {
         unsafe { DeleteObject(old.bitmap) };
     }
-    if !p.bitmap.is_null() && motion_on() {
+    if !p.bitmap.is_null() || p.text.is_some() {
         a.preview_anim = Some(Instant::now());
         anim_start();
     }
@@ -1207,6 +1256,8 @@ fn active_explorer_dir(fg: HWND) -> Option<String> {
 
 fn show() {
     let a = app();
+    a.hide_anim = None;
+    a.win_t0 = None;
     let fg = unsafe { GetForegroundWindow() };
     a.explorer_dir = active_explorer_dir(fg);
     let saved_mon = a.window_pos.and_then(|(px, py)| {
@@ -1239,16 +1290,13 @@ fn show() {
         Some((_, px, py)) => clamp_to_work(px, py, width, height, wr),
         None => clamp_to_work(wr.left + (wr.right - wr.left - width) / 2, wr.top + (wr.bottom - wr.top) / 4, width, height, wr),
     };
-    let moving = motion_on();
     unsafe {
         // Coming in: from transparent, 6px above where it lands.
-        SetLayeredWindowAttributes(a.hwnd, 0, if moving { 0 } else { 255 }, LWA_ALPHA);
-        SetWindowPos(a.hwnd, HWND_TOPMOST, x, y - if moving { scale(6) } else { 0 }, width, height, SWP_SHOWWINDOW);
+        SetLayeredWindowAttributes(a.hwnd, 0, 0, LWA_ALPHA);
+        SetWindowPos(a.hwnd, HWND_TOPMOST, x, y - scale(6), width, height, SWP_SHOWWINDOW);
     }
-    if moving {
-        a.show_anim = Some((Instant::now(), y));
-        anim_start();
-    }
+    a.show_anim = Some((Instant::now(), y));
+    anim_start();
     layout();
     unsafe {
         ShowWindow(a.hwnd, SW_SHOW);
@@ -1260,13 +1308,6 @@ fn show() {
     search();
 }
 
-/// Windows' "Animation effects" setting (off: nothing moves).
-fn motion_on() -> bool {
-    let mut on: i32 = 1;
-    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
-    on != 0
-}
-
 /// Ease-out (cubic) progress, 0..1, of an animation `ms` long started at `t0`.
 fn eased(t0: Instant, ms: u64) -> f32 {
     let p = (t0.elapsed().as_secs_f32() * 1000.0 / ms as f32).clamp(0.0, 1.0);
@@ -1274,25 +1315,135 @@ fn eased(t0: Instant, ms: u64) -> f32 {
 }
 
 const SHOW_MS: u64 = 120;
+/// The selection gliding to its row; short, since arrows are held down too.
+const SEL_MS: u64 = 110;
+/// The list scrolling to its first row.
+const SCROLL_MS: u64 = 140;
+/// The window growing or shrinking to its contents.
+const WIN_MS: u64 = 140;
+/// The preview pane sliding in.
+const PANE_MS: u64 = 180;
+/// A disk usage folder's list coming in.
+const LIST_MS: u64 = 180;
+/// The window fading out.
+const HIDE_MS: u64 = 90;
+
+/// Lays `color` over `r` at `alpha`, so what is drawn there fades in from the background as alpha falls.
+fn veil(dc: HDC, r: &RECT, color: u32, alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    unsafe {
+        let src = CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc, 1, 1);
+        let old = SelectObject(src, bmp);
+        SetPixel(src, 0, 0, color);
+        let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
+        AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, src, 0, 0, 1, 1, blend);
+        SelectObject(src, old);
+        DeleteObject(bmp);
+        DeleteDC(src);
+    }
+}
+
+/// What is left of an animation `ms` long started at `t0` (1 at the start, 0 when done), as 0..255.
+fn left_alpha(t0: Instant, ms: u64) -> u8 {
+    ((1.0 - eased(t0, ms)) * 255.0) as u8
+}
+
+/// A position in rows (the selection's, the list's scroll) that glides to where it is set
+/// from wherever it is drawn at that moment, so a held arrow key chases smoothly.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: f32,
+    to: f32,
+    t0: Option<Instant>,
+}
+
+impl Glide {
+    const fn at(v: f32) -> Self {
+        Glide { from: v, to: v, t0: None }
+    }
+    fn now(&self, ms: u64) -> f32 {
+        self.t0.map_or(self.to, |t0| self.from + (self.to - self.from) * eased(t0, ms))
+    }
+    /// Head for `to`; true when it starts moving.
+    fn aim(&mut self, to: f32, ms: u64) -> bool {
+        if to == self.to {
+            return false;
+        }
+        self.from = self.now(ms);
+        self.to = to;
+        self.t0 = Some(Instant::now());
+        true
+    }
+    /// Still moving after this frame?
+    fn moving(&mut self, ms: u64) -> bool {
+        if self.t0.is_some_and(|t0| eased(t0, ms) >= 1.0) {
+            self.t0 = None;
+        }
+        self.t0.is_some()
+    }
+}
 const BARS_MS: u64 = 300;
 const PREVIEW_MS: u64 = 120;
 
 /// One frame of whatever is moving; stops the timer when all are done.
 fn anim_tick() {
     let a = app();
+    if let Some((t0, from)) = a.hide_anim {
+        let e = eased(t0, HIDE_MS);
+        unsafe { SetLayeredWindowAttributes(a.hwnd, 0, (from as f32 * (1.0 - e)) as u8, LWA_ALPHA) };
+        if e >= 1.0 {
+            a.hide_anim = None;
+            a.win_t0 = None;
+            unsafe { ShowWindow(a.hwnd, SW_HIDE) };
+        }
+    }
+    let mut redraw = false;
+    // The window's size (and its left, kept centered) gliding, and its top coming in, moved in one call.
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(a.hwnd, &mut r) };
+    let mut place = None;
+    if let Some(t0) = a.win_t0 {
+        let e = eased(t0, WIN_MS);
+        let (f, t) = (a.win_from, a.win_to);
+        let mix = |p: i32, q: i32| p + ((q - p) as f32 * e).round() as i32;
+        let (w, h) = (mix(f.right - f.left, t.right - t.left), mix(f.bottom - f.top, t.bottom - t.top));
+        place = Some((mix(f.left, t.left), t.top, w, h));
+        if f.right - f.left != t.right - t.left {
+            place_edit(w);
+        }
+        redraw = true;
+        if e >= 1.0 {
+            a.win_t0 = None;
+        }
+    }
     if let Some((t0, top)) = a.show_anim {
         let e = eased(t0, SHOW_MS);
-        let mut r: RECT = unsafe { std::mem::zeroed() };
-        unsafe {
-            GetWindowRect(a.hwnd, &mut r);
-            SetLayeredWindowAttributes(a.hwnd, 0, (e * 255.0) as u8, LWA_ALPHA);
-            SetWindowPos(a.hwnd, std::ptr::null_mut(), r.left, top - ((1.0 - e) * scale(6) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        unsafe { SetLayeredWindowAttributes(a.hwnd, 0, (e * 255.0) as u8, LWA_ALPHA) };
+        let y = top - ((1.0 - e) * scale(6) as f32) as i32;
+        place = Some(place.map_or((r.left, y, 0, 0), |(x, _, w, h)| (x, y, w, h)));
         if e >= 1.0 {
             a.show_anim = None;
         }
     }
-    let mut redraw = false;
+    if let Some((x, y, w, h)) = place {
+        let size = if w == 0 { SWP_NOSIZE } else { 0 };
+        unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, y, w, h, size | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+    if let Some(t0) = a.pane_anim {
+        redraw = true;
+        if eased(t0, PANE_MS) >= 1.0 {
+            a.pane_anim = None;
+        }
+    }
+    if let Some((t0, _)) = a.list_slide {
+        redraw = true;
+        if eased(t0, LIST_MS) >= 1.0 {
+            a.list_slide = None;
+        }
+    }
     if let Some(t0) = a.bars_anim {
         redraw = true;
         if eased(t0, BARS_MS) >= 1.0 {
@@ -1305,10 +1456,14 @@ fn anim_tick() {
             a.preview_anim = None;
         }
     }
+    // Moving at the last frame: draw this one too, which is where it stops when it is done.
+    redraw |= a.sel_glide.t0.is_some() || a.top_glide.t0.is_some();
+    let gliding = a.sel_glide.moving(SEL_MS) | a.top_glide.moving(SCROLL_MS);
     if redraw {
         unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
     }
-    if a.show_anim.is_none() && a.bars_anim.is_none() && a.preview_anim.is_none() {
+    let windowing = a.win_t0.is_some() || a.hide_anim.is_some() || a.pane_anim.is_some() || a.list_slide.is_some();
+    if a.show_anim.is_none() && a.bars_anim.is_none() && a.preview_anim.is_none() && !gliding && !windowing {
         unsafe { KillTimer(a.hwnd, TIMER_ANIM) };
     }
 }
@@ -1318,8 +1473,18 @@ fn anim_start() {
     unsafe { SetTimer(app().hwnd, TIMER_ANIM, 8, None) };
 }
 
+/// Fades out quickly, then hides (anim_tick); show() during the fade takes it back.
 fn hide() {
-    unsafe { ShowWindow(app().hwnd, SW_HIDE) };
+    let a = app();
+    if unsafe { IsWindowVisible(a.hwnd) } == 0 || a.hide_anim.is_some() {
+        return;
+    }
+    let mut alpha = 255u8;
+    if let Some((t0, _)) = a.show_anim.take() {
+        alpha = (eased(t0, SHOW_MS) * 255.0) as u8;
+    }
+    a.hide_anim = Some((Instant::now(), alpha));
+    anim_start();
 }
 
 /// Menus (the right-click menu, the tray's) in the theme's colors: uxtheme
@@ -1381,10 +1546,12 @@ fn on_results(mut ans: Box<Answer>) {
     {
         // The disk usage view: largest first, the folder said below.
         a.items = std::mem::take(&mut ans.items);
-        if motion_on() {
-            a.bars_anim = Some(Instant::now());
-            anim_start();
+        a.bars_anim = Some(Instant::now());
+        if a.usage_dir != 2 {
+            a.list_slide = Some((Instant::now(), a.usage_dir));
         }
+        a.usage_dir = 2;
+        anim_start();
         let place = if dir == "/" { "كل الأقراص".to_string() } else { sys::display(dir.as_bytes()) };
         // (Latin parts isolated left-to-right, so the line reads in order.)
         a.status = format!("{}  ·  {}  ·  {}", items_ar(a.items.len()), ltr(&human_size(total)), ltr(&place));
@@ -1392,6 +1559,7 @@ fn on_results(mut ans: Box<Answer>) {
         a.sel = back.and_then(|n| a.items.iter().position(|it| it.name.trim_end_matches('\\') == n)).unwrap_or(0);
         a.top = 0;
         ensure_visible();
+        a.snap_list = true;
         a.hover = None;
         layout();
         request_preview();
@@ -1425,6 +1593,7 @@ fn on_results(mut ans: Box<Answer>) {
     }
     a.sel = 0;
     a.top = 0;
+    a.snap_list = true;
     a.hover = None;
     layout();
     request_preview();
@@ -1461,6 +1630,7 @@ fn items_ar(n: usize) -> String {
 /// Show what takes the space in `dir` (index form; "/": the drives).
 fn open_usage(dir: String) {
     let a = app();
+    a.usage_dir = a.usage.as_ref().map_or(2, |(cur, _)| usage_side(cur, &dir));
     // An empty box, so Backspace goes up a level (without searching).
     a.quiet = true;
     unsafe { SetWindowTextW(a.edit, w("").as_ptr()) };
@@ -1469,6 +1639,21 @@ fn open_usage(dir: String) {
     a.seq += 1;
     LATEST.store(a.seq, Ordering::Relaxed);
     let _ = a.jobs.send(Job::Usage(a.seq, dir));
+}
+
+/// The side a folder's list comes in from, after `cur`: deeper -1 (the left, where the path
+/// grows), up 1, elsewhere 0 (it fades in), the same folder 2 (it stays still).
+fn usage_side(cur: &str, dir: &str) -> i32 {
+    let under = |inner: &str, outer: &str| inner != outer && (outer == "/" || inner.starts_with(&format!("{outer}/")));
+    if cur == dir {
+        2
+    } else if under(dir, cur) {
+        -1
+    } else if under(cur, dir) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Navigate to `dir` in disk usage, recording the previous folder in back history.
@@ -2165,16 +2350,37 @@ fn paint() {
             y += scale(PAD) / 2;
         }
         let list_top = y;
-        let end = (a.top + MAX_ROWS).min(a.items.len());
-        for i in a.top..end {
+        if std::mem::take(&mut a.snap_list) {
+            a.sel_glide = Glide::at(a.sel as f32);
+            a.top_glide = Glide::at(a.top as f32);
+        } else if a.sel_glide.aim(a.sel as f32, SEL_MS) | a.top_glide.aim(a.top as f32, SCROLL_MS) {
+            anim_start();
+        }
+        let rh = scale(row_h());
+        let top_f = a.top_glide.now(SCROLL_MS);
+        let first = top_f.floor() as usize;
+        // Mid-scroll the rows sit part of a row up, and the list's edges cut them.
+        y -= ((top_f - first as f32) * rh as f32).round() as i32;
+        let shown = a.items.len().min(MAX_ROWS) as i32;
+        SaveDC(dc);
+        IntersectClipRect(dc, 0, list_top, lw, list_top + shown * rh);
+        if let Some((t0, side)) = a.list_slide {
+            let dx = side as f32 * (1.0 - eased(t0, LIST_MS)) * scale(28) as f32;
+            SetViewportOrgEx(dc, dx.round() as i32, 0, std::ptr::null_mut());
+        }
+        if !a.items.is_empty() {
+            let sy = list_top + ((a.sel_glide.now(SEL_MS) - top_f) * rh as f32).round() as i32;
+            let row = RECT { left: scale(8), top: sy, right: lw - scale(8), bottom: sy + rh };
+            round_fill(dc, &row, t.sel, scale(R));
+            let inset = rh * 3 / 10;
+            let bar = RECT { left: row.left, top: row.top + inset, right: row.left + scale(3), bottom: row.bottom - inset };
+            round_fill(dc, &bar, t.accent, PILL);
+        }
+        let end = (first + MAX_ROWS + 1).min(a.items.len());
+        for i in first..end {
             let it = &a.items[i];
-            let row = RECT { left: scale(8), top: y, right: lw - scale(8), bottom: y + scale(row_h()) };
-            if i == a.sel {
-                round_fill(dc, &row, t.sel, scale(R));
-                let inset = (row.bottom - row.top) * 3 / 10;
-                let bar = RECT { left: row.left, top: row.top + inset, right: row.left + scale(3), bottom: row.bottom - inset };
-                round_fill(dc, &bar, t.accent, PILL);
-            } else if a.hover == Some(i) {
+            let row = RECT { left: scale(8), top: y, right: lw - scale(8), bottom: y + rh };
+            if i != a.sel && a.hover == Some(i) {
                 round_fill(dc, &row, t.hover, scale(R));
             }
             let left = scale(62);
@@ -2260,15 +2466,19 @@ fn paint() {
             } else {
                 draw_text(dc, &it.dir, &mut r2, DT_LEFT | DT_PATH_ELLIPSIS);
             }
-            y += scale(row_h());
+            y += rh;
+        }
+        RestoreDC(dc, -1);
+        if let Some((t0, _)) = a.list_slide {
+            veil(dc, &RECT { left: 0, top: list_top, right: lw, bottom: list_top + shown * rh }, t.bg, left_alpha(t0, LIST_MS));
         }
 
         // A thin scroll mark at the list's edge, when there is more than shows.
         let n = a.items.len();
         if n > MAX_ROWS {
-            let track = (MAX_ROWS as i32) * scale(row_h());
+            let track = (MAX_ROWS as i32) * rh;
             let th = (track * MAX_ROWS as i32 / n as i32).max(scale(24));
-            let ty = list_top + ((track - th) as i64 * a.top as i64 / (n - MAX_ROWS) as i64) as i32;
+            let ty = list_top + ((track - th) as f32 * top_f / (n - MAX_ROWS) as f32).round() as i32;
             round_fill(dc, &RECT { left: lw - scale(5), top: ty, right: lw - scale(2), bottom: ty + th }, t.border, PILL);
         }
 
@@ -2290,6 +2500,8 @@ fn paint() {
         let fy = ch - scale(FOOT);
         let has_foot = !(a.query.trim().is_empty() && a.items.is_empty());
         if has_foot {
+            // (mid-resize the list can reach under it)
+            fill(dc, &RECT { left: 0, top: fy, right: cw, bottom: ch }, t.bg);
             fill(dc, &RECT { left: 0, top: fy, right: cw, bottom: fy + 1 }, t.line);
             SelectObject(dc, a.fonts.ui);
             SetTextColor(dc, t.sub);
@@ -2318,12 +2530,21 @@ fn paint() {
             draw_keys(dc, hints, scale(16), cw - scale(16) - status_w - scale(24), fy, ch, &t);
         }
 
-        // The preview pane.
+        // The preview pane (sliding in from its side, while the window widens over it).
+        let pane = RECT { left: lw, top: list_top - scale(PAD) / 2 + 1, right: cw, bottom: if has_foot { fy } else { ch } };
+        if previewing() {
+            SaveDC(dc);
+            IntersectClipRect(dc, pane.left, pane.top, pane.right, pane.bottom);
+            if let Some(t0) = a.pane_anim {
+                SetViewportOrgEx(dc, ((1.0 - eased(t0, PANE_MS)) * scale(24) as f32).round() as i32, 0, std::ptr::null_mut());
+            }
+        }
         if previewing() {
             let it = &a.items[a.sel];
             let bottom = if has_foot { fy } else { ch };
             fill(dc, &RECT { left: lw, top: list_top - scale(PAD) / 2 + 1, right: lw + 1, bottom }, t.line);
-            let (px, pr) = (lw + scale(16), cw - scale(16));
+            // (laid out at its full width, so the widening window uncovers it rather than squeezing it)
+            let (px, pr) = (lw + scale(16), lw + scale(PREVIEW_W) - scale(16));
             let info_h = scale(84);
             let area = RECT { left: px, top: list_top + scale(4), right: pr, bottom: bottom - info_h - scale(8) };
             let shown = a.preview.as_ref().filter(|p| p.path == it.path);
@@ -2341,6 +2562,9 @@ fn paint() {
                         let mut lr = RECT { left: area.left + scale(10), top: ly, right: area.right - scale(8), bottom: ly + lh };
                         draw_text(dc, l, &mut lr, DT_LEFT | DT_END_ELLIPSIS | DT_EXPANDTABS);
                         ly += lh;
+                    }
+                    if let Some(t0) = a.preview_anim {
+                        veil(dc, &area, t.bg, left_alpha(t0, PREVIEW_MS));
                     }
                 }
                 Some(p) if !p.bitmap.is_null() => draw_bitmap(dc, p.bitmap, &area, (a.preview_anim.map_or(1.0, |t0| eased(t0, PREVIEW_MS)) * 255.0) as u8),
@@ -2375,6 +2599,12 @@ fn paint() {
             SetTextColor(dc, if a.hover_btn == Some(Btn::Close) { t.text } else { t.sub });
             let mut c = cr;
             draw_text(dc, "\u{E711}", &mut c, DT_CENTER | DT_VCENTER);
+        }
+        if previewing() {
+            RestoreDC(dc, -1);
+            if let Some(t0) = a.pane_anim {
+                veil(dc, &pane, t.bg, left_alpha(t0, PANE_MS));
+            }
         }
 
         BitBlt(hdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
@@ -3856,6 +4086,7 @@ fn on_uninstalled(u: Box<Uninstalled>) {
     };
     a.sel = 0;
     a.top = 0;
+    a.snap_list = true;
     layout();
 }
 
@@ -4024,7 +4255,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ERASEBKGND => 1,
         WM_HOTKEY if wp as i32 == HOTKEY_ID => {
-            if unsafe { IsWindowVisible(hwnd) } != 0 && unsafe { GetForegroundWindow() } == hwnd {
+            if unsafe { IsWindowVisible(hwnd) } != 0 && unsafe { GetForegroundWindow() } == hwnd && a.hide_anim.is_none() {
                 hide();
             } else {
                 show();
@@ -4133,6 +4364,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut before: RECT = unsafe { std::mem::zeroed() };
                 unsafe { GetWindowRect(hwnd, &mut before) };
                 a.show_anim = None;
+                a.win_t0 = None;
                 unsafe {
                     ReleaseCapture();
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
@@ -4356,6 +4588,17 @@ fn main() {
         items: Vec::new(),
         sel: 0,
         top: 0,
+        sel_glide: Glide::at(0.0),
+        top_glide: Glide::at(0.0),
+        win_t0: None,
+        win_from: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        win_to: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        pane_anim: None,
+        pane_shown: false,
+        list_slide: None,
+        usage_dir: 2,
+        hide_anim: None,
+        snap_list: true,
         hover: None,
         status: String::new(),
         seq: 0,
@@ -4452,5 +4695,34 @@ mod tests {
     fn file_url_decodes_spaces_and_arabic() {
         assert_eq!(decode_file_url("file:///C:/Users/Ali%20H/Desktop/%D8%A7%D9%84%D9%85%D8%B3%D8%AA%D9%88%D8%AF%D8%B9").as_deref(), Some(r"C:\Users\Ali H\Desktop\المستودع"));
         assert_eq!(decode_file_url("https://example.com"), None);
+    }
+
+    #[test]
+    fn usage_list_comes_from_the_side_you_went() {
+        assert_eq!(usage_side("/", "/C:"), -1);
+        assert_eq!(usage_side("/C:/Users", "/C:/Users/ali"), -1);
+        assert_eq!(usage_side("/C:/Users/ali", "/C:/Users"), 1);
+        assert_eq!(usage_side("/C:/Users", "/"), 1);
+        assert_eq!(usage_side("/C:/Users", "/C:/Users2"), 0, "a sibling with the same start is not under it");
+        assert_eq!(usage_side("/C:/Users", "/C:/Users"), 2);
+    }
+
+    #[test]
+    fn glide_heads_on_from_where_it_is_drawn() {
+        let mut g = Glide::at(2.0);
+        assert!(!g.aim(2.0, 1000), "the same row is no move");
+        assert!(g.aim(6.0, 1000));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mid = g.now(1000);
+        assert!(mid > 2.0 && mid < 6.0, "{mid}");
+        // A held key turns it back mid-way: it leaves from there, not from 6 or 2.
+        g.aim(1.0, 1000);
+        assert!((g.from - mid).abs() < 0.2, "{} vs {mid}", g.from);
+        assert!(g.moving(1000));
+        let mut g = Glide::at(0.0);
+        g.aim(3.0, 5);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!g.moving(5), "a finished glide stops");
+        assert_eq!(g.now(5), 3.0);
     }
 }
