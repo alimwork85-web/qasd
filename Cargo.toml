@@ -1,6 +1,6 @@
 [package]
 name = "qasd"
-version = "0.11.0"
+version = "0.12.0"
 authors = ["Ali Alhumedi"]
 edition = "2024"
 license = "MIT"

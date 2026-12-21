@@ -4,6 +4,28 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 ---
 
+## v0.12.0 — 2026-12-21
+
+### English
+
+**Smooth motion:** The selection glides between rows instead of jumping, and the list scrolls smoothly past its eighth row, with the arrow keys held down too. The window grows and shrinks with its results, the preview pane slides in from its side (text previews now fade in like images), and in disk usage (`Ctrl+U`) a folder's list comes in from the left when you go deeper and from the right when you go up. `Esc` fades the window out instead of cutting it off.
+
+**Motion always on:** Motion no longer turns off with Windows' "Animation effects" setting. Every animation is short (about 0.1–0.2 s), and new results still appear at once while you type.
+
+**Update:** unzip and run `install.cmd`.
+
+Developer / المطوّر: **Ali Alhumedi**
+
+### بالعربية
+
+**حركة ناعمة:** التحديد ينزلق بين الصفوف بدل القفز، والقائمة تنساب عند التمرير بعد الصف الثامن، حتى مع إبقاء السهم مضغوطاً. والنافذة تكبر وتصغر مع عدد النتائج، ولوحة المعاينة تنزلق من جانبها (ومعاينات النصوص صارت تتلاشى عند ظهورها كالصور)، وفي «حجم المجلدات» (`Ctrl+U`) تدخل قائمة المجلد من اليسار حين تتعمق ومن اليمين حين تصعد. و`Esc` يُخفي النافذة بتلاشٍ سريع بدل الاختفاء المفاجئ.
+
+**الحركة تعمل دائماً:** لم تعد الحركة تتوقف بإعداد «تأثيرات الحركة» في ويندوز. كل حركة قصيرة (نحو 0.1 إلى 0.2 ثانية)، والنتائج الجديدة تظهر فوراً أثناء الكتابة.
+
+المطوّر / الناشر: **Ali Alhumedi**
+
+---
+
 ## v0.11.0 — 2026-12-21
 
 ### English

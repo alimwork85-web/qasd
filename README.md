@@ -93,7 +93,7 @@ Press **Alt+Q** anywhere. A search box opens over whatever you are doing, and re
 - The app lives in the system tray. Right-click the tray icon to start with Windows or quit.
 - It is plain Win32, so it opens instantly and uses a few MB of memory.
 - It follows the system's light or dark theme and DPI settings. Menus, confirmations and the tray icon follow it too.
-- Motion is short and rare: the window fades in, disk usage bars grow, previews fade in. All of it stops when Windows' "Animation effects" setting is off.
+- Motion is short and rare: the window fades in, the selection glides between rows, the list scrolls smoothly, the window grows and shrinks with its results, the preview pane slides in, disk usage folders slide in from the side you went, bars grow, and the window fades out when it hides.
 
 ---
 
@@ -304,6 +304,7 @@ Short version: open an issue for bugs and ideas, run `cargo fmt` and `cargo test
 - **سحب النافذة وتعدد الشاشات:** اسحب النافذة من أي مساحة فارغة لحفظ موقعها، مع خيار «إعادة للمنتصف» في القائمة، وتقييدها داخل حدود الشاشة بسلاسة عبر الشاشات.
 - **Ctrl+P** يُظهر لوحة المعاينة أو يخفيها.
 - عندما يكون مربع البحث فارغاً تظهر عمليات البحث السابقة.
+- **حركة قصيرة وسريعة:** التحديد ينزلق بين النتائج، والقائمة تنساب عند التمرير، والنافذة تكبر وتصغر مع عدد النتائج، ولوحة المعاينة تنزلق من جانبها، ومجلدات «حجم المجلدات» تدخل من الجهة التي ذهبت إليها، والنافذة تتلاشى حين تختفي.
 
 **حجم المجلدات:** اضغط **Ctrl+U** لمعرفة ما يشغل مساحة القرص: المحتويات من الأكبر إلى الأصغر (مع استثناء ملفات OneDrive السحابية والروابط الصلبة المكررة من حجم القرص)، مع شريط مسار تفاعلي وتاريخ تنقل (`Alt+Left/Right` و`Alt+Up` و`F5`). وإذا استُدعي «قصد» من داخل مستكشف ويندوز فسيفتح `Ctrl+U` مباشرة على مجلد التبويب النشط. وهذا كله يُحسب من الفهرس دون قراءة القرص.
 
