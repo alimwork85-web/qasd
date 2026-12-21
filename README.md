@@ -137,11 +137,11 @@ qasd "git:modified in:~\Projects\app"     # git status filters
 
 Press **Ctrl+U** in the search window, click the pie button, or right-click a folder. It shows what takes up space:
 
-- The contents of a folder, largest first.
+- The contents of a folder, largest first (cloud-only OneDrive files and duplicate NTFS hard links count as 0 B on disk, while keeping their logical size for search).
 - Each item's size, its share of the total, and a bar.
-- Every drive, when no folder is selected.
+- Every drive, when no folder is selected — or the active File Explorer tab's folder if Qasd was opened from Explorer.
 
-Enter goes into a folder, Backspace goes up one level, and Esc returns to search. Sizes come from the index, so the view appears in a fraction of a second without reading the disk.
+Click any breadcrumb segment to jump up, press Enter to go in, Backspace or Alt+Up to go up, Alt+Left/Right for history, F5 to refresh, Delete to move to the Recycle Bin, and Esc to return to search. Sizes come from the index, so the view appears in a fraction of a second without reading the disk.
 
 ---
 
@@ -305,7 +305,7 @@ Short version: open an issue for bugs and ideas, run `cargo fmt` and `cargo test
 - **Ctrl+P** يُظهر لوحة المعاينة أو يخفيها.
 - عندما يكون مربع البحث فارغاً تظهر عمليات البحث السابقة.
 
-**حجم المجلدات:** اضغط **Ctrl+U** لمعرفة ما يشغل مساحة القرص: المحتويات من الأكبر إلى الأصغر، مع الحجم والنسبة وشريط يوضحها. وهذا كله يُحسب من الفهرس دون قراءة القرص.
+**حجم المجلدات:** اضغط **Ctrl+U** لمعرفة ما يشغل مساحة القرص: المحتويات من الأكبر إلى الأصغر (مع استثناء ملفات OneDrive السحابية والروابط الصلبة المكررة من حجم القرص)، مع شريط مسار تفاعلي وتاريخ تنقل (`Alt+Left/Right` و`Alt+Up` و`F5`). وإذا استُدعي «قصد» من داخل مستكشف ويندوز فسيفتح `Ctrl+U` مباشرة على مجلد التبويب النشط. وهذا كله يُحسب من الفهرس دون قراءة القرص.
 
 **البحث من الطرفية:**
 

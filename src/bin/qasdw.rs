@@ -285,6 +285,11 @@ struct App {
     usage: Option<(String, u64)>,
     /// Going up: the folder we came from, to select it again.
     usage_select: Option<String>,
+    /// Disk usage navigation history (Alt+Left / Alt+Right).
+    usage_back: Vec<String>,
+    usage_fwd: Vec<String>,
+    /// Active File Explorer folder (index form) captured when the window opened.
+    explorer_dir: Option<String>,
     /// Setting the search box's text ourselves: not a search.
     quiet: bool,
     /// The window coming in: when it started, and where it lands (top).
@@ -307,6 +312,8 @@ enum Btn {
     Close,
     /// Under an empty search box: a ready-made search (index in CHIPS).
     Chip(usize),
+    /// In the disk usage view: a clickable breadcrumb segment.
+    Crumb(usize),
 }
 
 /// Ready-made searches, one click each: (label, query). They only fill
@@ -329,9 +336,79 @@ fn chips_shown() -> bool {
     a.usage.is_none() && a.query.trim().is_empty() && a.items.iter().all(|it| it.history)
 }
 
-/// Where the results start: under the search box, and the chips if shown.
+/// Where the results start: under the search box, and the chips or breadcrumbs if shown.
 fn head() -> i32 {
-    scale(HEAD) + if chips_shown() { scale(CHIPS_H) } else { 0 }
+    scale(HEAD) + if chips_shown() || app().usage.is_some() { scale(CHIPS_H) } else { 0 }
+}
+
+/// Breadcrumb segments for disk usage `dir` (index form): `(label, target_dir)`.
+fn usage_crumbs(dir: &str) -> Vec<(String, String)> {
+    let mut out = vec![("كل الأقراص".to_string(), "/".to_string())];
+    if dir == "/" || dir.is_empty() {
+        return out;
+    }
+    let mut acc = String::new();
+    for part in dir.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(part);
+        out.push((part.to_string(), acc.clone()));
+    }
+    out
+}
+
+/// The breadcrumb pills' rectangles (right to left), clipped from the middle if too wide.
+fn crumb_rects() -> Vec<(RECT, String, String)> {
+    let a = app();
+    let Some((dir, _)) = &a.usage else { return Vec::new() };
+    let all = usage_crumbs(dir);
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(a.hwnd, &mut rc) };
+    let max_right = scale(WIDTH).min(rc.right) - scale(12);
+    let min_left = scale(12);
+    let avail = (max_right - min_left).max(scale(120));
+    let (top, bottom) = (scale(HEAD) + scale(4), scale(HEAD) + scale(CHIPS_H) - scale(6));
+    let sep_w = scale(16);
+    let mut widths = Vec::with_capacity(all.len());
+    unsafe {
+        let dc = GetDC(a.hwnd);
+        let old = SelectObject(dc, a.fonts.ui);
+        for (label, _) in &all {
+            let t: Vec<u16> = label.encode_utf16().collect();
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32, &mut sz);
+            widths.push(sz.cx + scale(18));
+        }
+        SelectObject(dc, old);
+        ReleaseDC(a.hwnd, dc);
+    }
+    // Always keep root (0) and the last segment; keep as many trailing segments as fit.
+    let mut shown: Vec<usize> = (0..all.len()).collect();
+    let total_w = |idxs: &[usize]| -> i32 {
+        idxs.iter().map(|&i| widths[i]).sum::<i32>() + (idxs.len().saturating_sub(1) as i32) * sep_w
+    };
+    if total_w(&shown) > avail && all.len() > 2 {
+        let mut tail = vec![all.len() - 1];
+        let mut used = widths[0] + sep_w + widths[all.len() - 1];
+        for i in (1..all.len() - 1).rev() {
+            if used + sep_w + widths[i] <= avail {
+                used += sep_w + widths[i];
+                tail.push(i);
+            } else {
+                break;
+            }
+        }
+        tail.reverse();
+        shown = std::iter::once(0).chain(tail).collect();
+    }
+    let mut right = max_right;
+    let mut out = Vec::with_capacity(shown.len());
+    for i in shown {
+        let wd = widths[i];
+        let (label, target) = all[i].clone();
+        out.push((RECT { left: (right - wd).max(min_left), top, right, bottom }, label, target));
+        right -= wd + sep_w;
+    }
+    out
 }
 
 /// The chips' rectangles, right to left from the right edge (Arabic).
@@ -407,6 +484,8 @@ fn btn_at(x: i32, y: i32) -> Option<Btn> {
         Some(Btn::Close)
     } else if chips_shown() && y < head() {
         chip_rects().iter().position(|r| inside(r, x, y)).map(Btn::Chip)
+    } else if app().usage.is_some() && y >= scale(HEAD) && y < head() {
+        crumb_rects().iter().position(|(r, _, _)| inside(r, x, y)).map(Btn::Crumb)
     } else {
         None
     }
@@ -1049,8 +1128,87 @@ fn set_fonts(dpi: u32) {
     unsafe { SendMessageW(a.edit, WM_SETFONT, a.fonts.input as usize, 1) };
 }
 
+/// Decode a `file:///...` URL from Explorer into a Windows filesystem path.
+fn decode_file_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file:///")?;
+    let mut bytes = Vec::with_capacity(rest.len());
+    let s = rest.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' && i + 2 < s.len() {
+            let hi = (s[i + 1] as char).to_digit(16);
+            let lo = (s[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                bytes.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(if s[i] == b'/' { b'\\' } else { s[i] });
+        i += 1;
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    (path.len() >= 2 && path.as_bytes()[1] == b':').then_some(path)
+}
+
+/// If `fg` is a File Explorer window (`CabinetWClass`), return its active folder
+/// in index form (`/C:/...`), bounded to 50 ms so hung network shares never stall UI.
+fn active_explorer_dir(fg: HWND) -> Option<String> {
+    if fg.is_null() {
+        return None;
+    }
+    let mut cls = [0u16; 64];
+    let n = unsafe { GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32) } as usize;
+    if String::from_utf16_lossy(&cls[..n]) != "CabinetWClass" {
+        return None;
+    }
+    let tab_cls = w("ShellTabWindowClass");
+    let active_tab = unsafe { FindWindowExW(fg, std::ptr::null_mut(), tab_cls.as_ptr(), std::ptr::null()) } as usize;
+    let fg_val = fg as isize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IServiceProvider};
+        use windows::Win32::UI::Shell::{IShellBrowser, IShellWindows, IWebBrowserApp, SID_STopLevelBrowser, ShellWindows};
+        use windows::core::{Interface, VARIANT};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let res = (|| -> Option<String> {
+            let sw: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
+            let count = unsafe { sw.Count() }.ok()?;
+            let mut fallback: Option<String> = None;
+            for i in 0..count {
+                let Ok(disp) = (unsafe { sw.Item(&VARIANT::from(i)) }) else { continue };
+                let Ok(wb) = disp.cast::<IWebBrowserApp>() else { continue };
+                let Ok(h) = (unsafe { wb.HWND() }) else { continue };
+                if h.0 != fg_val {
+                    continue;
+                }
+                let url = unsafe { wb.LocationURL() }.ok().map(|b| b.to_string()).unwrap_or_default();
+                let Some(win_path) = decode_file_url(&url) else { continue };
+                let idx_path = String::from_utf8_lossy(&sys::from_user(&win_path)).into_owned();
+                if active_tab != 0
+                    && let Ok(sp) = wb.cast::<IServiceProvider>()
+                    && let Ok(sb) = (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
+                    && let Ok(th) = (unsafe { sb.GetWindow() })
+                    && th.0 as usize == active_tab
+                {
+                    return Some(idx_path);
+                }
+                if fallback.is_none() {
+                    fallback = Some(idx_path);
+                }
+            }
+            fallback
+        })();
+        unsafe { CoUninitialize() };
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(Duration::from_millis(50)).ok().flatten()
+}
+
 fn show() {
     let a = app();
+    let fg = unsafe { GetForegroundWindow() };
+    a.explorer_dir = active_explorer_dir(fg);
     let saved_mon = a.window_pos.and_then(|(px, py)| {
         let m = unsafe { MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONULL) };
         if m.is_null() { None } else { Some((m, px, py)) }
@@ -1313,13 +1471,27 @@ fn open_usage(dir: String) {
     let _ = a.jobs.send(Job::Usage(a.seq, dir));
 }
 
-/// Disk usage of the selected folder, or of every drive.
+/// Navigate to `dir` in disk usage, recording the previous folder in back history.
+fn navigate_usage(dir: String) {
+    let a = app();
+    if let Some((cur, _)) = &a.usage
+        && *cur != dir
+    {
+        a.usage_back.push(cur.clone());
+        a.usage_fwd.clear();
+    }
+    open_usage(dir);
+}
+
+/// Disk usage of the selected folder, or the active Explorer folder, or every drive.
 fn usage_of_selection() {
     let a = app();
     let dir = match a.items.get(a.sel) {
         Some(it) if it.is_dir && !it.history => String::from_utf8_lossy(&sys::from_user(&it.path)).into_owned(),
-        _ => "/".to_string(),
+        _ => a.explorer_dir.clone().unwrap_or_else(|| "/".to_string()),
     };
+    a.usage_back.clear();
+    a.usage_fwd.clear();
     open_usage(dir);
 }
 
@@ -1331,19 +1503,47 @@ fn usage_up() {
         return;
     }
     let (parent, name) = match dir.rfind('/') {
-        Some(0) if dir.len() <= 3 => ("/".to_string(), dir[1..].to_string()),
         Some(0) => ("/".to_string(), dir[1..].to_string()),
         Some(i) => (dir[..i].to_string(), dir[i + 1..].to_string()),
         None => ("/".to_string(), dir.clone()),
     };
     a.usage_select = Some(name);
-    open_usage(parent);
+    navigate_usage(parent);
+}
+
+/// Alt+Left in disk usage: go to the previous visited folder.
+fn usage_back() {
+    let a = app();
+    let Some(prev) = a.usage_back.pop() else { return };
+    if let Some((cur, _)) = &a.usage {
+        a.usage_fwd.push(cur.clone());
+    }
+    open_usage(prev);
+}
+
+/// Alt+Right in disk usage: go forward in visited folders.
+fn usage_forward() {
+    let a = app();
+    let Some(next) = a.usage_fwd.pop() else { return };
+    if let Some((cur, _)) = &a.usage {
+        a.usage_back.push(cur.clone());
+    }
+    open_usage(next);
+}
+
+/// F5 in disk usage: re-query the current folder from the live index.
+fn usage_refresh() {
+    if let Some((dir, _)) = app().usage.clone() {
+        open_usage(dir);
+    }
 }
 
 /// Back to searching, with what was typed before.
 fn exit_usage() {
     let a = app();
     a.usage = None;
+    a.usage_back.clear();
+    a.usage_fwd.clear();
     search();
 }
 
@@ -1408,7 +1608,7 @@ fn open(i: usize, reveal: bool) {
         return;
     }
     if a.usage.is_some() && it.is_dir && !reveal {
-        open_usage(String::from_utf8_lossy(&sys::from_user(&it.path)).into_owned());
+        navigate_usage(String::from_utf8_lossy(&sys::from_user(&it.path)).into_owned());
         return;
     }
     // A program: where it is installed (never run it from here).
@@ -1559,11 +1759,15 @@ fn key(vk: u32) -> bool {
     let a = app();
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
     match vk as u16 {
         VK_ESCAPE if a.usage.is_some() => exit_usage(),
         VK_ESCAPE => hide(),
         VK_BACK if a.usage.is_some() && a.query.is_empty() && !ctrl => usage_up(),
-        VK_LEFT if a.usage.is_some() && unsafe { GetKeyState(VK_MENU as i32) } < 0 => usage_up(),
+        VK_LEFT if a.usage.is_some() && alt => usage_back(),
+        VK_RIGHT if a.usage.is_some() && alt => usage_forward(),
+        VK_UP if a.usage.is_some() && alt => usage_up(),
+        VK_F5 if a.usage.is_some() => usage_refresh(),
         k if ctrl && k == b'U' as u16 => {
             if a.usage.is_some() {
                 exit_usage()
@@ -1931,6 +2135,25 @@ fn paint() {
                 SetTextColor(dc, if lit { t.accent } else { t.text });
                 let mut tr = RECT { left: r.left + scale(12), top: r.top, right: r.right - scale(12 + CHIP_GLYPH), bottom: r.bottom };
                 draw_text(dc, CHIPS[i].0, &mut tr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+            }
+        } else if a.usage.is_some() {
+            // Interactive breadcrumbs for the disk usage view.
+            SelectObject(dc, a.fonts.ui);
+            let crumbs = crumb_rects();
+            let last = crumbs.len().saturating_sub(1);
+            for (i, (r, label, _)) in crumbs.iter().enumerate() {
+                let lit = a.hover_btn == Some(Btn::Crumb(i));
+                let active = i == last;
+                round_fill(dc, r, if lit { t.sel } else { t.chip }, PILL);
+                SetTextColor(dc, if lit || active { t.accent } else { t.text });
+                let mut tr = *r;
+                let display = if i == 0 { label.clone() } else { ltr(label) };
+                draw_text(dc, &display, &mut tr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+                if i < last {
+                    let mut sr = RECT { left: r.left - scale(16), top: r.top, right: r.left, bottom: r.bottom };
+                    SetTextColor(dc, t.sub);
+                    draw_text(dc, "‹", &mut sr, DT_CENTER | DT_VCENTER);
+                }
             }
         }
 
@@ -3657,6 +3880,14 @@ fn on_deleted(d: Box<Deleted>) {
     } else if let Some(it) = a.items.iter_mut().find(|it| it.path == d.path) {
         it.size = it.size.map(|n| n.saturating_sub(r.bytes));
     }
+    if let Some((dir, total)) = a.usage.as_mut() {
+        let new_total: u64 = a.items.iter().filter_map(|it| it.size).sum();
+        *total = new_total;
+        for it in &mut a.items {
+            it.share = if new_total > 0 { it.size.unwrap_or(0) as f32 / new_total as f32 } else { 0.0 };
+        }
+        let _ = dir;
+    }
     layout();
     request_preview();
     if !r.skipped.is_empty() {
@@ -3875,6 +4106,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // The toggle flips the preview both ways; ✕ closes it.
                     Btn::Toggle | Btn::Close => toggle_preview(),
                     Btn::Chip(i) => apply_chip(i),
+                    Btn::Crumb(i) => {
+                        if let Some((_, _, target)) = crumb_rects().into_iter().nth(i) {
+                            navigate_usage(target);
+                        }
+                    }
                 }
                 unsafe { SetFocus(a.edit) };
                 return 0;
@@ -4141,6 +4377,9 @@ fn main() {
         hover_btn: None,
         usage: None,
         usage_select: None,
+        usage_back: Vec::new(),
+        usage_fwd: Vec::new(),
+        explorer_dir: None,
         quiet: false,
         show_anim: None,
         bars_anim: None,
@@ -4176,7 +4415,7 @@ fn main() {
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-        if msg.message == WM_KEYDOWN && msg.hwnd == edit && key(msg.wParam as u32) {
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && msg.hwnd == edit && key(msg.wParam as u32) {
             continue;
         }
         // (Enter and Esc would beep in a single-line EDIT.)
@@ -4187,5 +4426,31 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crumbs_split_root_and_nested() {
+        assert_eq!(usage_crumbs("/"), vec![("كل الأقراص".into(), "/".into())]);
+        assert_eq!(
+            usage_crumbs("/C:/Users/suailali/Downloads"),
+            vec![
+                ("كل الأقراص".into(), "/".into()),
+                ("C:".into(), "/C:".into()),
+                ("Users".into(), "/C:/Users".into()),
+                ("suailali".into(), "/C:/Users/suailali".into()),
+                ("Downloads".into(), "/C:/Users/suailali/Downloads".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_url_decodes_spaces_and_arabic() {
+        assert_eq!(decode_file_url("file:///C:/Users/Ali%20H/Desktop/%D8%A7%D9%84%D9%85%D8%B3%D8%AA%D9%88%D8%AF%D8%B9").as_deref(), Some(r"C:\Users\Ali H\Desktop\المستودع"));
+        assert_eq!(decode_file_url("https://example.com"), None);
     }
 }

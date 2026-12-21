@@ -90,6 +90,14 @@ pub const KIND_OTHER: u8 = 3;
 pub const FLAG_HIDDEN: u8 = 1 << 2;
 /// Directory that is a mount point we did not descend into.
 pub const FLAG_MOUNT: u8 = 1 << 3;
+/// File stored only in the cloud (e.g. OneDrive placeholder): 0 bytes on disk.
+pub const FLAG_CLOUD: u8 = 1 << 4;
+/// Secondary hard link to an MFT record already counted once: 0 bytes on disk.
+pub const FLAG_HARDLINK_DUP: u8 = 1 << 5;
+/// Flags meaning a file occupies no additional space on disk.
+pub const FLAG_NO_DISK: u8 = FLAG_CLOUD | FLAG_HARDLINK_DUP;
+/// FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE.
+pub const ATTR_CLOUD: u32 = 0x0040_0000 | 0x0000_1000;
 
 const ATTR_HIDDEN: u32 = 0x2;
 const ATTR_DIRECTORY: u32 = 0x10;
@@ -314,6 +322,9 @@ fn list_into(path: &[u8], l: &mut Listing) -> bool {
             if a & ATTR_HIDDEN != 0 {
                 kind |= FLAG_HIDDEN;
             }
+            if kind & 3 == KIND_FILE && a & ATTR_CLOUD != 0 {
+                kind |= FLAG_CLOUD;
+            }
             let size = if kind & 3 == KIND_FILE { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 } else { 0 };
             let mtime = sys::filetime_secs(fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime);
             add(l, &name, kind, size, mtime);
@@ -350,6 +361,9 @@ pub fn stat(path: &[u8]) -> Option<(u8, u64, u32)> {
     };
     if a & ATTR_HIDDEN != 0 {
         kind |= FLAG_HIDDEN;
+    }
+    if kind & 3 == KIND_FILE && a & ATTR_CLOUD != 0 {
+        kind |= FLAG_CLOUD;
     }
     let size = if kind & 3 == KIND_FILE { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 } else { 0 };
     Some((kind, size, sys::filetime_secs(fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime)))

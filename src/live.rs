@@ -101,6 +101,13 @@ pub enum Applied {
     Rebuild,
 }
 
+/// Size occupied on disk: cloud-only placeholders and secondary hard links
+/// keep their logical size for search/filtering but contribute 0 to disk usage.
+#[inline]
+fn disk_size(kind: u8, size: u64) -> u64 {
+    if kind & 3 == walk::KIND_FILE && kind & walk::FLAG_NO_DISK == 0 { size } else { 0 }
+}
+
 impl Live {
     pub fn new(base: Index) -> Live {
         base.prefault();
@@ -202,13 +209,13 @@ impl Live {
         if let Some(d) = self.base_alive(&path).and_then(|e| self.base.dir_of(e)) {
             let (a, b) = (self.base.dir_start(d as usize), self.base.dir_end(d as usize));
             for i in a..b {
-                if !self.is_dead(i) && self.base.kind(i as usize) & 3 == walk::KIND_FILE {
-                    total += self.base.size_of(i as usize);
+                if !self.is_dead(i) {
+                    total += disk_size(self.base.kind(i as usize), self.base.size_of(i as usize));
                 }
             }
         }
         let (lo, hi) = subtree_bounds(&path);
-        total + self.over.range(lo..hi).filter(|(_, o)| o.kind & 3 == walk::KIND_FILE).map(|(_, o)| o.size).sum::<u64>()
+        total + self.over.range(lo..hi).map(|(_, o)| disk_size(o.kind, o.size)).sum::<u64>()
     }
 
     /// What takes the space in folder `path`: each child with its size (a
@@ -228,10 +235,9 @@ impl Live {
                 let size = match self.base.dir_of(c as u32) {
                     Some(cd) if kind & 3 == KIND_DIR => {
                         let (a, b) = (self.base.dir_start(cd as usize), self.base.dir_end(cd as usize));
-                        (a..b).filter(|&i| !self.is_dead(i) && self.base.kind(i as usize) & 3 == walk::KIND_FILE).map(|i| self.base.size_of(i as usize)).sum()
+                        (a..b).filter(|&i| !self.is_dead(i)).map(|i| disk_size(self.base.kind(i as usize), self.base.size_of(i as usize))).sum()
                     }
-                    _ if kind & 3 == walk::KIND_FILE => self.base.size_of(c),
-                    _ => 0,
+                    _ => disk_size(kind, self.base.size_of(c)),
                 };
                 out.insert(self.base.name(c).to_vec(), (kind, size, self.base.mtime(c)));
             }
@@ -250,9 +256,7 @@ impl Live {
                 e.0 = o.kind;
                 e.2 = o.mtime;
             }
-            if o.kind & 3 == walk::KIND_FILE {
-                e.1 += o.size;
-            }
+            e.1 += disk_size(o.kind, o.size);
         }
         if base_dir.is_none() && out.is_empty() && !self.over.contains_key(&path) {
             return None;
@@ -652,5 +656,30 @@ mod tests {
         assert!(names.contains(&&b"C:"[..]));
         assert!(walk::list_one(b"/C:").is_some_and(|l| !l.ents.is_empty()));
         assert!(lstat(b"/C:/Windows").is_some_and(|a| a.kind & 3 == KIND_DIR));
+    }
+
+    #[test]
+    fn usage_skips_cloud_and_hardlink_dups() {
+        let mut names = Vec::new();
+        let mut ents = Vec::new();
+        let mut push = |name: &[u8], kind: u8, size: u64| {
+            ents.push(RawEnt { name_off: names.len() as u32, name_len: name.len() as u16, kind, size, mtime: 0, child: NONE });
+            names.extend_from_slice(name);
+        };
+        push(b"local.bin", walk::KIND_FILE, 1000);
+        push(b"cloud.bin", walk::KIND_FILE | walk::FLAG_CLOUD, 5000);
+        push(b"link2.bin", walk::KIND_FILE | walk::FLAG_HARDLINK_DUP, 1000);
+        let root = Listing { id: 0, names: b"C:".to_vec(), ents: vec![RawEnt { name_off: 0, name_len: 2, kind: KIND_DIR, size: 0, mtime: 0, child: 1 }] };
+        let dir = Listing { id: 1, names, ents };
+        let live = Live::new(Index::build(vec![root, dir], 0, 0, b""));
+        assert_eq!(live.tree_size(b"/C:"), 1000);
+        let u = live.usage(b"/C:").unwrap();
+        let by_name: HashMap<Vec<u8>, u64> = u.into_iter().map(|(n, _, s, _)| (n, s)).collect();
+        assert_eq!(by_name[b"local.bin".as_slice()], 1000);
+        assert_eq!(by_name[b"cloud.bin".as_slice()], 0);
+        assert_eq!(by_name[b"link2.bin".as_slice()], 0);
+        // Logical size is preserved in the index for search/size: filters.
+        let cloud_idx = live.base.lookup(b"/C:/cloud.bin").unwrap() as usize;
+        assert_eq!(live.base.size_of(cloud_idx), 5000);
     }
 }

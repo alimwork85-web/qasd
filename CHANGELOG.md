@@ -4,6 +4,32 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 ---
 
+## v0.11.0 — 2026-12-21
+
+### English
+
+**Accurate size on disk:** Cloud-only files (such as OneDrive placeholders) and duplicate NTFS hard links (such as `C:\Windows\WinSxS` / `System32`) are counted as `0 B` in disk usage (`Ctrl+U`) and folder sizes, while preserving their logical size for search results and `size:` filters. Index format bumped to `FSIDX015` (rebuilds automatically once).
+
+**Explorer-aware disk usage:** When Qasd is opened while Windows File Explorer is the active window, pressing `Ctrl+U` immediately opens disk usage on the active Explorer tab's folder (queried via `IShellWindows` with a 50 ms timeout so network shares never stall the UI), while keeping general search whole-disk.
+
+**Upgraded disk usage navigation:** Added interactive clickable breadcrumbs above the list, history navigation (`Alt+Left` / `Alt+Right`), parent navigation (`Alt+Up` alongside `Backspace`), live refresh (`F5`), and instant bar/total updates after deleting an item.
+
+**Update:** unzip and run `install.cmd`.
+
+Developer / المطوّر: **Ali Alhumedi**
+
+### بالعربية
+
+**دقة الحجم الفعلي على القرص:** الملفات السحابية الخالصة (مثل ملفات `OneDrive` غير المنزّلة) والروابط الصلبة المكررة في `NTFS` (مثل `C:\Windows\WinSxS` و`System32`) تُحسب بصفر بايت في تحليل المساحة (`Ctrl+U`) وأحجام المجلدات، مع إبقاء حجمها المنطقي محفوظًا لنتائج البحث وفلتر `size:`. رُقِّي تنسيق الفهرس إلى `FSIDX015` (يعيد البناء تلقائيًا مرة واحدة).
+
+**فتح تحليل المساحة على مجلد المستكشف النشط:** عند استدعاء «قَصْد» ونافذة مستكشف ويندوز هي الأمامية، يفتح `Ctrl+U` تحليل المساحة مباشرة على مجلد التبويب النشط (عبر `IShellWindows` بمهلة 50 مللي ثانية كي لا تتجمد الواجهة على مجلدات الشبكة)، مع إبقاء البحث العام على الجهاز كله.
+
+**ترقية التنقل في شاشة المساحة:** أُضيف شريط مسار تفاعلي قابل للنقر أعلى القائمة، وتاريخ رجوع وتقدم (`Alt+Left` / `Alt+Right`)، وصعود للمجلد الأب (`Alt+Up` إلى جانب `Backspace`)، وتحديث فوري (`F5`)، وتحديث مباشر لأشرطة النسب والإجمالي بعد حذف عنصر.
+
+المطوّر / الناشر: **Ali Alhumedi**
+
+---
+
 ## v0.10.0 — 2026-12-06
 
 ### بالعربية

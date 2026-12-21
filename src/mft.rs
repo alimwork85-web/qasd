@@ -10,7 +10,7 @@
 //! Opening a volume for reading needs administrator rights; without them
 //! (or on FAT/ReFS) `scan_volume` returns None and the caller crawls.
 
-use crate::walk::{FLAG_HIDDEN, KIND_DIR, KIND_FILE, KIND_LINK, Listing, NONE, RawEnt};
+use crate::walk::{ATTR_CLOUD, FLAG_CLOUD, FLAG_HARDLINK_DUP, FLAG_HIDDEN, KIND_DIR, KIND_FILE, KIND_LINK, Listing, NONE, RawEnt};
 use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -337,6 +337,9 @@ fn parse(chunk: &mut [u8], first: u32, rec_size: usize, sector: usize) -> Part {
         if attrs & ATTR_HIDDEN != 0 {
             r.kind |= FLAG_HIDDEN;
         }
+        if r.kind & 3 == KIND_FILE && attrs & ATTR_CLOUD != 0 {
+            r.kind |= FLAG_CLOUD;
+        }
         r.size = if r.kind & 3 == KIND_FILE { data_size.unwrap_or(fn_size) } else { 0 };
         p.recs.push((no, r));
     }
@@ -524,6 +527,7 @@ fn build(parts: Vec<Part>, n: usize, drive: &[u8]) -> Vec<Listing> {
             let nm = &p.names[ni as usize];
             let name = &p.bytes[nm.off as usize..nm.off as usize + nm.len as usize];
             let r = recs[nm.rec as usize];
+            let mut kind = r.kind;
             let mut child = NONE;
             if r.kind & 3 == KIND_DIR && !seen[nm.rec as usize] {
                 let cp = if blocking { crate::live::join(&path, name) } else { Vec::new() };
@@ -533,8 +537,14 @@ fn build(parts: Vec<Part>, n: usize, drive: &[u8]) -> Vec<Listing> {
                     next_id += 1;
                     stack.push((nm.rec, child, cp));
                 }
+            } else if r.kind & 3 == KIND_FILE {
+                if seen[nm.rec as usize] {
+                    kind |= FLAG_HARDLINK_DUP;
+                } else {
+                    seen[nm.rec as usize] = true;
+                }
             }
-            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind: r.kind, size: r.size, mtime: r.mtime, child });
+            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size: r.size, mtime: r.mtime, child });
             l.names.extend_from_slice(name);
         }
         out.push(l);
@@ -551,5 +561,24 @@ mod tests {
         // 0x21: 1-byte length, 2-byte offset. Then a negative delta, then sparse.
         let b = [0x21, 0x10, 0x00, 0x01, 0x11, 0x05, 0xF0, 0x01, 0x08, 0x00];
         assert_eq!(runs(&b), vec![(0x100, 0x10), (0x100 - 16, 5), (-1, 8)]);
+    }
+
+    #[test]
+    fn hardlinks_marked_once() {
+        let mut p = Part::default();
+        p.recs.push((ROOT, Rec { used: true, dir: true, kind: KIND_DIR, size: 0, mtime: 0 }));
+        p.recs.push((20, Rec { used: true, dir: false, kind: KIND_FILE, size: 4096, mtime: 0 }));
+        p.recs.push((21, Rec { used: true, dir: false, kind: KIND_FILE | FLAG_CLOUD, size: 8192, mtime: 0 }));
+        for (rec, name) in [(20, b"a.bin".as_slice()), (20, b"b.bin".as_slice()), (21, b"c.bin".as_slice())] {
+            p.names.push(Name { rec, parent: ROOT, off: p.bytes.len() as u32, len: name.len() as u16 });
+            p.bytes.extend_from_slice(name);
+        }
+        let ls = build(vec![p], 32, b"/C:");
+        let ents = &ls[0].ents;
+        assert_eq!(ents.len(), 3);
+        assert_eq!(ents[0].kind & FLAG_HARDLINK_DUP, 0);
+        assert_ne!(ents[1].kind & FLAG_HARDLINK_DUP, 0);
+        assert_ne!(ents[2].kind & FLAG_CLOUD, 0);
+        assert_eq!(ents[2].size, 8192);
     }
 }
