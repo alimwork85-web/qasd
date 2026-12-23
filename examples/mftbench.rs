@@ -49,10 +49,8 @@ fn main() {
             writeln!(out, "    {p}").unwrap();
         }
         // Where missing branches start: a missing path whose parent is there.
-        let tops: Vec<_> = pw
-            .difference(&pm)
-            .filter(|p| p.iter().rposition(|&b| b == b'/').is_some_and(|c| pm.contains(&p[..c]) || p[..c] == d[..]))
-            .collect();
+        let tops: Vec<_> =
+            pw.difference(&pm).filter(|p| p.iter().rposition(|&b| b == b'/').is_some_and(|c| pm.contains(&p[..c]) || p[..c] == d[..])).collect();
         writeln!(out, "  missing branch tops: {}", tops.len()).unwrap();
         for p in tops.iter().take(4) {
             writeln!(out, "    {}", qasd::sys::display(p)).unwrap();

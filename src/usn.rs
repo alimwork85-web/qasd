@@ -14,7 +14,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FileIdType, OPEN_EXISTING, OpenFileById,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::{FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0};
+use windows_sys::Win32::System::Ioctl::{
+    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
+};
 
 const BUF: usize = 1 << 20;
 
@@ -59,7 +61,16 @@ fn open(drive: &[u8]) -> Option<Journal> {
     let mut jd: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
     let mut n = 0u32;
     let ok = unsafe {
-        DeviceIoControl(root.0, FSCTL_QUERY_USN_JOURNAL, std::ptr::null(), 0, (&raw mut jd).cast(), size_of::<USN_JOURNAL_DATA_V0>() as u32, &mut n, std::ptr::null_mut())
+        DeviceIoControl(
+            root.0,
+            FSCTL_QUERY_USN_JOURNAL,
+            std::ptr::null(),
+            0,
+            (&raw mut jd).cast(),
+            size_of::<USN_JOURNAL_DATA_V0>() as u32,
+            &mut n,
+            std::ptr::null_mut(),
+        )
     };
     (ok != 0).then_some(Journal { root, id: jd.UsnJournalID, first: jd.FirstUsn, next: jd.NextUsn })
 }
@@ -75,7 +86,14 @@ impl Journal {
     /// Records from `start` on, one buffer's worth; and where the next read
     /// starts. Empty at the end.
     fn read(&self, start: i64, buf: &mut [u8]) -> Option<(Vec<Rec>, i64)> {
-        let rd = READ_USN_JOURNAL_DATA_V0 { StartUsn: start, ReasonMask: 0xFFFF_FFFF, ReturnOnlyOnClose: 0, Timeout: 0, BytesToWaitFor: 0, UsnJournalID: self.id };
+        let rd = READ_USN_JOURNAL_DATA_V0 {
+            StartUsn: start,
+            ReasonMask: 0xFFFF_FFFF,
+            ReturnOnlyOnClose: 0,
+            Timeout: 0,
+            BytesToWaitFor: 0,
+            UsnJournalID: self.id,
+        };
         let mut n = 0u32;
         let ok = unsafe {
             DeviceIoControl(
@@ -105,8 +123,16 @@ impl Journal {
             }
             // V2: 64-bit ids. (A V3 record carries 128-bit ids; NTFS uses the low 64.)
             let (parent, usn, ts) = match major {
-                2 => (u64::from_le_bytes(b[16..24].try_into().unwrap()), i64::from_le_bytes(b[24..32].try_into().unwrap()), i64::from_le_bytes(b[32..40].try_into().unwrap())),
-                3 if len >= 76 => (u64::from_le_bytes(b[24..32].try_into().unwrap()), i64::from_le_bytes(b[40..48].try_into().unwrap()), i64::from_le_bytes(b[48..56].try_into().unwrap())),
+                2 => (
+                    u64::from_le_bytes(b[16..24].try_into().unwrap()),
+                    i64::from_le_bytes(b[24..32].try_into().unwrap()),
+                    i64::from_le_bytes(b[32..40].try_into().unwrap()),
+                ),
+                3 if len >= 76 => (
+                    u64::from_le_bytes(b[24..32].try_into().unwrap()),
+                    i64::from_le_bytes(b[40..48].try_into().unwrap()),
+                    i64::from_le_bytes(b[48..56].try_into().unwrap()),
+                ),
                 _ => {
                     at += len;
                     continue;
@@ -125,9 +151,20 @@ impl Journal {
 
     /// A folder's path from its file id.
     fn path_of(&self, id: u64) -> Option<Vec<u8>> {
-        let d = FILE_ID_DESCRIPTOR { dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32, Type: FileIdType, Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id as i64 } };
+        let d = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id as i64 },
+        };
         let h = unsafe {
-            OpenFileById(self.root.0, &d, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), FILE_FLAG_BACKUP_SEMANTICS)
+            OpenFileById(
+                self.root.0,
+                &d,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
         };
         if h == INVALID_HANDLE_VALUE {
             return None;

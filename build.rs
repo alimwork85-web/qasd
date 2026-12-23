@@ -10,8 +10,9 @@ fn main() {
     let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets");
     let path = |f: &str| dir.join(f).display().to_string().replace('\\', "\\\\");
     // One script per program: the same but for the name Task Manager shows.
-    let rc = |description: &str, internal: &str| format!(
-        r#"#pragma code_page(65001)
+    let rc = |description: &str, internal: &str| {
+        format!(
+            r#"#pragma code_page(65001)
 1 ICON "{icon}"
 2 ICON "{tray_dark}"
 3 ICON "{tray_light}"
@@ -44,15 +45,16 @@ BEGIN
   END
 END
 "#,
-        icon = path("qasd.ico"),
-        tray_dark = path("qasd-tray-dark.ico"),
-        tray_light = path("qasd-tray-light.ico"),
-        manifest = path("qasd.manifest"),
-        v0 = parts[0],
-        v1 = parts[1],
-        v2 = parts[2],
-        v3 = parts[3],
-    );
+            icon = path("qasd.ico"),
+            tray_dark = path("qasd-tray-dark.ico"),
+            tray_light = path("qasd-tray-light.ico"),
+            manifest = path("qasd.manifest"),
+            v0 = parts[0],
+            v1 = parts[1],
+            v2 = parts[2],
+            v3 = parts[3],
+        )
+    };
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=assets/qasd.ico");
     println!("cargo:rerun-if-changed=assets/qasd-tray-dark.ico");

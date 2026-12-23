@@ -73,7 +73,9 @@ pub fn list() -> Vec<Program> {
         loop {
             let mut name = [0u16; 512];
             let mut n = name.len() as u32;
-            let rc = unsafe { RegEnumKeyExW(h, i, name.as_mut_ptr(), &mut n, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            let rc = unsafe {
+                RegEnumKeyExW(h, i, name.as_mut_ptr(), &mut n, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
             i += 1;
             if rc == 259 {
                 break; // ERROR_NO_MORE_ITEMS
@@ -83,7 +85,10 @@ pub fn list() -> Vec<Program> {
             }
             let sub = String::from_utf16_lossy(&name[..n as usize]);
             let (Some(display), Some(uninstall)) = (get_str(h, &sub, "DisplayName"), get_str(h, &sub, "UninstallString")) else { continue };
-            if get_dword(h, &sub, "SystemComponent") == Some(1) || get_str(h, &sub, "ParentKeyName").is_some() || get_str(h, &sub, "ReleaseType").is_some_and(|t| t.contains("Update") || t == "Hotfix") {
+            if get_dword(h, &sub, "SystemComponent") == Some(1)
+                || get_str(h, &sub, "ParentKeyName").is_some()
+                || get_str(h, &sub, "ReleaseType").is_some_and(|t| t.contains("Update") || t == "Hotfix")
+            {
                 continue;
             }
             let icon = get_str(h, &sub, "DisplayIcon").map(|s| icon_file(&s)).filter(|s| !s.is_empty());
@@ -146,7 +151,11 @@ fn bare_name(name: &str) -> String {
     let name = name.split(" (").next().unwrap_or(name);
     let name = name.split(" - ").next().unwrap_or(name);
     let mut words: Vec<&str> = name.split_whitespace().collect();
-    while words.len() > 1 && words.last().is_some_and(|w| w.bytes().any(|c| c.is_ascii_digit()) || ["x64", "x86", "64-bit", "32-bit"].contains(&w.to_ascii_lowercase().as_str())) {
+    while words.len() > 1
+        && words
+            .last()
+            .is_some_and(|w| w.bytes().any(|c| c.is_ascii_digit()) || ["x64", "x86", "64-bit", "32-bit"].contains(&w.to_ascii_lowercase().as_str()))
+    {
         words.pop();
     }
     words.join(" ")
@@ -171,7 +180,13 @@ fn leftovers_in(p: &Program, roots: &[String], still: &[Program]) -> Vec<String>
     }
     names.retain(|n| n.chars().count() >= 3);
     // A name another installed program also goes by is not this one's.
-    let taken = |n: &str| still.iter().any(|o| o.key != p.key && (bare_name(&o.name).eq_ignore_ascii_case(n) || o.location.as_deref().is_some_and(|l| l.rsplit('\\').next().is_some_and(|d| d.eq_ignore_ascii_case(n)))));
+    let taken = |n: &str| {
+        still.iter().any(|o| {
+            o.key != p.key
+                && (bare_name(&o.name).eq_ignore_ascii_case(n)
+                    || o.location.as_deref().is_some_and(|l| l.rsplit('\\').next().is_some_and(|d| d.eq_ignore_ascii_case(n))))
+        })
+    };
     let mut out: Vec<String> = Vec::new();
     for root in roots {
         for n in &names {
@@ -223,14 +238,26 @@ mod tests {
         let base = std::env::temp_dir().join(format!("qasd-left-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (local, roaming) = (base.join("Local"), base.join("Roaming"));
-        for d in [local.join("Firefox"), local.join("Mozilla").join("Firefox"), roaming.join("Mozilla Firefox"), local.join("Other"), base.join("inst")] {
+        for d in
+            [local.join("Firefox"), local.join("Mozilla").join("Firefox"), roaming.join("Mozilla Firefox"), local.join("Other"), base.join("inst")]
+        {
             std::fs::create_dir_all(d).unwrap();
         }
         let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        let me = Program { name: "Mozilla Firefox (x64 en-US)".into(), publisher: "Mozilla".into(), version: "1".into(), size: None, icon: None, location: Some(s(&base.join("inst"))), uninstall: String::new(), key: "HKCU\\ff".into() };
+        let me = Program {
+            name: "Mozilla Firefox (x64 en-US)".into(),
+            publisher: "Mozilla".into(),
+            version: "1".into(),
+            size: None,
+            icon: None,
+            location: Some(s(&base.join("inst"))),
+            uninstall: String::new(),
+            key: "HKCU\\ff".into(),
+        };
         let mut found = leftovers_in(&me, &[s(&local), s(&roaming)], &[]);
         found.sort();
-        let mut want = vec![s(&local.join("Firefox")), s(&local.join("Mozilla").join("Firefox")), s(&roaming.join("Mozilla Firefox")), s(&base.join("inst"))];
+        let mut want =
+            vec![s(&local.join("Firefox")), s(&local.join("Mozilla").join("Firefox")), s(&roaming.join("Mozilla Firefox")), s(&base.join("inst"))];
         want.sort();
         assert_eq!(found, want);
         // Another installed program named Firefox: its folders aren't offered.

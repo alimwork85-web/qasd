@@ -3,12 +3,12 @@
 
 use crate::frecency::{self, Frecency};
 use crate::git::{self, Git};
+use qasd::pipe::{Conn, Listener};
 use qasd::walk::{KIND_DIR, KIND_FILE, KIND_LINK};
 use qasd::{Engine, Found, Options, Query};
 use regex::bytes::Regex;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use qasd::pipe::{Conn, Listener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

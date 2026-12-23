@@ -20,19 +20,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING, ReadDirectoryChangesW,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DBT_DEVTYP_HANDLE, DEV_BROADCAST_HANDLE, DEV_BROADCAST_HDR, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HDEVNOTIFY, KillTimer, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterDeviceNotificationW, SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, WM_APP,
-    WM_DEVICECHANGE, WM_TIMER, WNDCLASSW,
+    DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HDEVNOTIFY, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterDeviceNotificationW, SetTimer, SetWindowLongPtrW, TranslateMessage, UnregisterDeviceNotification, WM_APP, WM_DEVICECHANGE, WM_TIMER,
+    WNDCLASSW,
 };
 
 pub const MUST_SCAN_SUBDIRS: u32 = 0x1;
@@ -86,8 +86,10 @@ impl Watcher {
         let notify = unsafe { RegisterDeviceNotificationW(hwnd, (&raw const filter).cast(), DEVICE_NOTIFY_WINDOW_HANDLE) };
         let stop = Arc::new(AtomicBool::new(false));
         let (stop2, hs) = (stop.clone(), h as usize);
-        let thread =
-            std::thread::Builder::new().name(format!("qasd-watch-{}", root[1] as char)).spawn(move || follow(hs as HANDLE, root, tx, stop2, stream)).ok();
+        let thread = std::thread::Builder::new()
+            .name(format!("qasd-watch-{}", root[1] as char))
+            .spawn(move || follow(hs as HANDLE, root, tx, stop2, stream))
+            .ok();
         Some(Watcher { handle: h, stop, thread, notify })
     }
 
@@ -233,7 +235,9 @@ fn device_thread(tx: Sender<Vec<Event>>, stream: u32, ready: std::sync::mpsc::Se
     unsafe { RegisterClassW(&wc) };
     // Top-level and never shown: volume arrivals are broadcast to top-level
     // windows only, not to message-only ones.
-    let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null()) };
+    let hwnd = unsafe {
+        CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null())
+    };
     let _ = ready.send(hwnd as usize);
     if hwnd.is_null() {
         return;

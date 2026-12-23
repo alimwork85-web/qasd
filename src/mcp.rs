@@ -426,8 +426,10 @@ fn find_apps(a: &Value) -> Result<String, String> {
     if found.is_empty() {
         return Ok(format!("no app matches '{q}'"));
     }
-    Ok(found.iter().map(|x| format!("{}	{}", x.name, x.target())).collect::<Vec<_>>().join("
-"))
+    Ok(found.iter().map(|x| format!("{}	{}", x.name, x.target())).collect::<Vec<_>>().join(
+        "
+",
+    ))
 }
 
 /// The first of `keys` given as a string.

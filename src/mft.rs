@@ -14,7 +14,7 @@ use crate::walk::{ATTR_CLOUD, FLAG_CLOUD, FLAG_HARDLINK_DUP, FLAG_HIDDEN, KIND_D
 use rayon::prelude::*;
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FlushFileBuffers, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    CreateFileW, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, OPEN_EXISTING, ReadFile,
     SetFilePointerEx,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -376,7 +376,16 @@ fn read_parts(drive: &[u8]) -> Option<(Vec<Part>, usize)> {
     let mut vd: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
     let mut n = 0u32;
     let ok = unsafe {
-        DeviceIoControl(vol.0, FSCTL_GET_NTFS_VOLUME_DATA, std::ptr::null(), 0, (&raw mut vd).cast(), size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, std::ptr::null_mut())
+        DeviceIoControl(
+            vol.0,
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            std::ptr::null(),
+            0,
+            (&raw mut vd).cast(),
+            size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+            &mut n,
+            std::ptr::null_mut(),
+        )
     };
     if ok == 0 {
         return None;

@@ -306,13 +306,7 @@ pub fn drives() -> Vec<Vec<u8>> {
     let removable = std::env::var_os("QASD_NO_REMOVABLE").is_none() && cfg.removable;
     list_drives()
         .into_iter()
-        .filter(|d| {
-            if d.removable {
-                removable
-            } else {
-                cfg.drives.is_empty() || cfg.drives.contains(&d.letter)
-            }
-        })
+        .filter(|d| if d.removable { removable } else { cfg.drives.is_empty() || cfg.drives.contains(&d.letter) })
         .map(|d| format!("/{}:", d.letter).into_bytes())
         .collect()
 }

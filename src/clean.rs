@@ -109,7 +109,10 @@ struct Guard {
 fn guard() -> Guard {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let home = crate::sys::display(crate::sys::home().as_bytes());
-    let mut exact: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "PUBLIC", "APPDATA", "LOCALAPPDATA"].iter().filter_map(|k| env(k)).collect();
+    let mut exact: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "PUBLIC", "APPDATA", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(|k| env(k))
+        .collect();
     for sub in ["", r"\AppData", r"\AppData\Local", r"\AppData\Roaming", r"\AppData\LocalLow"] {
         exact.push(format!("{home}{sub}"));
     }
@@ -143,7 +146,10 @@ fn check_in(path: &str, link: bool, g: &Guard, cache: Option<usize>) -> Result<W
         return Err("مسار غير مدعوم".into());
     }
     // A short name (PROGRA~1) still there after expanding: refuse, don't guess.
-    let short = |s: &str| s.len() <= 12 && s.split('.').next().and_then(|n| n.rsplit_once('~')).is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));
+    let short = |s: &str| {
+        s.len() <= 12
+            && s.split('.').next().and_then(|n| n.rsplit_once('~')).is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()))
+    };
     if segs.iter().any(|s| short(s)) {
         return Err("اسم مختصر لم يُعرف اسمه الكامل".into());
     }
@@ -341,7 +347,8 @@ mod tests {
         std::fs::write(victim.join("sub").join("b.txt"), b"123").unwrap();
         std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
         // A junction inside the victim pointing outside it.
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(victim.join("jn")).arg(&outside).output().unwrap().status.success();
+        let ok =
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(victim.join("jn")).arg(&outside).output().unwrap().status.success();
         assert!(ok, "mklink /J");
         // A file held open with no sharing: in use.
         let held = victim.join("held.txt");

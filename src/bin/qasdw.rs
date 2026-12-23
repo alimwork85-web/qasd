@@ -401,9 +401,7 @@ fn crumb_rects() -> Vec<(RECT, String, String)> {
     }
     // Always keep root (0) and the last segment; keep as many trailing segments as fit.
     let mut shown: Vec<usize> = (0..all.len()).collect();
-    let total_w = |idxs: &[usize]| -> i32 {
-        idxs.iter().map(|&i| widths[i]).sum::<i32>() + (idxs.len().saturating_sub(1) as i32) * sep_w
-    };
+    let total_w = |idxs: &[usize]| -> i32 { idxs.iter().map(|&i| widths[i]).sum::<i32>() + (idxs.len().saturating_sub(1) as i32) * sep_w };
     if total_w(&shown) > avail && all.len() > 2 {
         let mut tail = vec![all.len() - 1];
         let mut used = widths[0] + sep_w + widths[all.len() - 1];
@@ -637,7 +635,10 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                             let found = app_items(&apps, &q);
                             let mut files = items(&v);
                             // An app's own Start menu shortcut would show twice.
-                            files.retain(|f| !(f.name.to_lowercase().ends_with(".lnk") && found.iter().any(|x| f.name[..f.name.len() - 4].eq_ignore_ascii_case(&x.name))));
+                            files.retain(|f| {
+                                !(f.name.to_lowercase().ends_with(".lnk")
+                                    && found.iter().any(|x| f.name[..f.name.len() - 4].eq_ignore_ascii_case(&x.name)))
+                            });
                             a.items = assemble(calc_item(&q), found, files, setting_items(&q), &q);
                         }
                         Ok(v) => {
@@ -666,7 +667,21 @@ fn item(path: &str, is_dir: bool) -> Item {
     let (dir, name) = (path[..cut.saturating_sub(1).max(if cut == 3 { 3 } else { 0 })].to_string(), path[cut..].to_string());
     let dir = if dir.is_empty() { path[..cut].to_string() } else { dir };
     let cache = qasd::clean::is_cache(&path);
-    Item { name: if name.is_empty() { path.clone() } else { name }, dir, path, is_dir, size: None, mtime: 0, history: false, share: 0.0, app: false, cache, program: None, calc: false, setting: None }
+    Item {
+        name: if name.is_empty() { path.clone() } else { name },
+        dir,
+        path,
+        is_dir,
+        size: None,
+        mtime: 0,
+        history: false,
+        share: 0.0,
+        app: false,
+        cache,
+        program: None,
+        calc: false,
+        setting: None,
+    }
 }
 
 /// `app: words`: the installed programs (the words narrow them).
@@ -685,7 +700,21 @@ fn program_items(progs: &[qasd::programs::Program], q: &str) -> Vec<Item> {
             let p = &progs[i];
             let dir = [p.publisher.as_str(), p.version.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("  ·  ");
             let path = p.icon.clone().or_else(|| p.location.clone()).unwrap_or_default();
-            Item { path, name: p.name.clone(), dir, is_dir: false, size: p.size, mtime: 0, history: false, share: 0.0, app: false, cache: false, program: Some(Box::new(p.clone())), calc: false, setting: None }
+            Item {
+                path,
+                name: p.name.clone(),
+                dir,
+                is_dir: false,
+                size: p.size,
+                mtime: 0,
+                history: false,
+                share: 0.0,
+                app: false,
+                cache: false,
+                program: Some(Box::new(p.clone())),
+                calc: false,
+                setting: None,
+            }
         })
         .collect()
 }
@@ -694,7 +723,21 @@ fn program_items(progs: &[qasd::programs::Program], q: &str) -> Vec<Item> {
 fn app_items(apps: &[qasd::apps::App], q: &str) -> Vec<Item> {
     qasd::apps::find(apps, q, 4)
         .into_iter()
-        .map(|x| Item { path: x.target(), name: x.name.clone(), dir: "تطبيق".into(), is_dir: false, size: None, mtime: 0, history: false, share: 0.0, app: true, cache: false, program: None, calc: false, setting: None })
+        .map(|x| Item {
+            path: x.target(),
+            name: x.name.clone(),
+            dir: "تطبيق".into(),
+            is_dir: false,
+            size: None,
+            mtime: 0,
+            history: false,
+            share: 0.0,
+            app: true,
+            cache: false,
+            program: None,
+            calc: false,
+            setting: None,
+        })
         .collect()
 }
 
@@ -852,7 +895,9 @@ mod history {
     }
 
     pub fn load() -> Vec<String> {
-        std::fs::read_to_string(file()).map(|s| s.lines().filter(|l| !l.trim().is_empty()).take(MAX).map(str::to_string).collect()).unwrap_or_default()
+        std::fs::read_to_string(file())
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).take(MAX).map(str::to_string).collect())
+            .unwrap_or_default()
     }
 
     fn save(v: &[String]) {
@@ -896,10 +941,70 @@ static LATEST_PREVIEW: AtomicU64 = AtomicU64::new(0);
 
 /// Extensions read as text, whatever their contents look like.
 const TEXT_EXTS: &[&str] = &[
-    "txt", "md", "markdown", "rs", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "json", "jsonc", "toml", "yaml", "yml", "xml", "html", "htm",
-    "css", "scss", "less", "c", "h", "cc", "cpp", "hpp", "cs", "java", "kt", "go", "rb", "php", "sh", "bash", "ps1", "psm1", "bat", "cmd", "ini",
-    "cfg", "conf", "log", "csv", "tsv", "sql", "swift", "lua", "r", "m", "vue", "svelte", "dart", "gradle", "properties", "env", "gitignore",
-    "editorconfig", "srt", "vtt", "tex", "rst", "lock", "svg",
+    "txt",
+    "md",
+    "markdown",
+    "rs",
+    "py",
+    "js",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "jsx",
+    "json",
+    "jsonc",
+    "toml",
+    "yaml",
+    "yml",
+    "xml",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "less",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "hpp",
+    "cs",
+    "java",
+    "kt",
+    "go",
+    "rb",
+    "php",
+    "sh",
+    "bash",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "ini",
+    "cfg",
+    "conf",
+    "log",
+    "csv",
+    "tsv",
+    "sql",
+    "swift",
+    "lua",
+    "r",
+    "m",
+    "vue",
+    "svelte",
+    "dart",
+    "gradle",
+    "properties",
+    "env",
+    "gitignore",
+    "editorconfig",
+    "srt",
+    "vtt",
+    "tex",
+    "rst",
+    "lock",
+    "svg",
 ];
 
 /// Make the preview of `path` (a Windows path) at about `px` pixels wide.
@@ -982,7 +1087,21 @@ fn preview_thread(rx: Receiver<(u64, String, bool, i32)>, hwnd: usize) {
 fn history_items() -> Vec<Item> {
     history::load()
         .into_iter()
-        .map(|q| Item { path: String::new(), name: q, dir: String::new(), is_dir: false, size: None, mtime: 0, history: true, share: 0.0, app: false, cache: false, program: None, calc: false, setting: None })
+        .map(|q| Item {
+            path: String::new(),
+            name: q,
+            dir: String::new(),
+            is_dir: false,
+            size: None,
+            mtime: 0,
+            history: true,
+            share: 0.0,
+            app: false,
+            cache: false,
+            program: None,
+            calc: false,
+            setting: None,
+        })
         .collect()
 }
 
@@ -1036,7 +1155,13 @@ fn window_height() -> i32 {
     if previewing() {
         rows = rows.max(PREVIEW_ROWS);
     }
-    let body = if rows > 0 { rows * row_h() + PAD } else if nothing_found() { EMPTY_H } else { 0 };
+    let body = if rows > 0 {
+        rows * row_h() + PAD
+    } else if nothing_found() {
+        EMPTY_H
+    } else {
+        0
+    };
     let foot = if a.query.trim().is_empty() && a.items.is_empty() { 0 } else { FOOT };
     head() + scale(body + foot)
 }
@@ -1979,7 +2104,9 @@ fn key(vk: u32) -> bool {
         }
         // Delete on a result: only with nothing after the caret to delete in the box.
         VK_DELETE if a.items.get(a.sel).is_some_and(|it| it.program.is_some()) && caret_at_end() => uninstall(a.sel),
-        VK_DELETE if a.items.get(a.sel).is_some_and(|it| !it.history && !it.app && !it.calc && it.setting.is_none()) && caret_at_end() => delete_item(a.sel),
+        VK_DELETE if a.items.get(a.sel).is_some_and(|it| !it.history && !it.app && !it.calc && it.setting.is_none()) && caret_at_end() => {
+            delete_item(a.sel)
+        }
         k if ctrl && k == b'P' as u16 => toggle_preview(),
         k if ctrl && k == VK_OEM_COMMA => open_settings(),
         k if ctrl && (0x31..=0x39).contains(&k) => quick_launch((k - 0x30) as usize),
@@ -2567,7 +2694,9 @@ fn paint() {
                         veil(dc, &area, t.bg, left_alpha(t0, PREVIEW_MS));
                     }
                 }
-                Some(p) if !p.bitmap.is_null() => draw_bitmap(dc, p.bitmap, &area, (a.preview_anim.map_or(1.0, |t0| eased(t0, PREVIEW_MS)) * 255.0) as u8),
+                Some(p) if !p.bitmap.is_null() => {
+                    draw_bitmap(dc, p.bitmap, &area, (a.preview_anim.map_or(1.0, |t0| eased(t0, PREVIEW_MS)) * 255.0) as u8)
+                }
                 _ => {}
             }
             // What it is.
@@ -2709,8 +2838,15 @@ fn starts_with_windows() -> bool {
     let (k, v) = startup_key();
     let mut n = 0u32;
     unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), windows_sys::Win32::System::Registry::RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut n)
-            == 0
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            k.as_ptr(),
+            v.as_ptr(),
+            windows_sys::Win32::System::Registry::RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut n,
+        ) == 0
     }
 }
 
@@ -2781,8 +2917,8 @@ mod shell_menu {
     use windows::Win32::Foundation::{HWND as WHWND, LPARAM as WLPARAM, LRESULT as WLRESULT, POINT as WPOINT, WPARAM as WWPARAM};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2,
-        IContextMenu3, IShellFolder, ILFree, SHBindToParent, SHParseDisplayName,
+        CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
+        ILFree, IShellFolder, SHBindToParent, SHParseDisplayName,
     };
     use windows::Win32::UI::WindowsAndMessaging::HMENU as WHMENU;
     use windows::core::{Interface, PCSTR, PCWSTR};
@@ -2869,7 +3005,8 @@ mod shell_menu {
             let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
             SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).ok()?;
             let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-            let r = SHBindToParent::<IShellFolder>(pidl, Some(&mut child)).and_then(|f| f.GetUIObjectOf(WHWND(hwnd), &[child as *const ITEMIDLIST], None));
+            let r = SHBindToParent::<IShellFolder>(pidl, Some(&mut child))
+                .and_then(|f| f.GetUIObjectOf(WHWND(hwnd), &[child as *const ITEMIDLIST], None));
             ILFree(Some(pidl));
             r.ok()
         }
@@ -2908,7 +3045,10 @@ mod shell_menu {
 /// Drag result `i` to another program (a mail, an editor, a folder).
 fn start_drag(i: usize) {
     let a = app();
-    let Some(path) = a.items.get(i).filter(|it| !it.history && it.program.is_none() && !it.calc && it.setting.is_none()).map(|it| it.path.clone()) else { return };
+    let Some(path) = a.items.get(i).filter(|it| !it.history && it.program.is_none() && !it.calc && it.setting.is_none()).map(|it| it.path.clone())
+    else {
+        return;
+    };
     // The target gets focus while dropping: don't hide meanwhile.
     a.menu_up = true;
     let took = shell_menu::drag(&path, a.hwnd);
@@ -2991,7 +3131,12 @@ mod dialog {
     fn body_rect(hwnd: HWND) -> RECT {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(hwnd, &mut rc) };
-        RECT { left: scale(PAD), top: scale(PAD) + scale(34), right: rc.right - scale(PAD), bottom: rc.bottom - scale(PAD) - scale(BTN_H) - scale(16) }
+        RECT {
+            left: scale(PAD),
+            top: scale(PAD) + scale(34),
+            right: rc.right - scale(PAD),
+            bottom: rc.bottom - scale(PAD) - scale(BTN_H) - scale(16),
+        }
     }
 
     /// The details' height at width `w`.
@@ -3050,7 +3195,20 @@ mod dialog {
             GetWindowRect(a.hwnd, &mut or);
             let (x, y) = ((or.left + or.right) / 2 - wd / 2, or.top + scale(70));
             let title = w("قصد");
-            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class.as_ptr(), title.as_ptr(), WS_POPUP, x, y, wd, h, a.hwnd, std::ptr::null_mut(), hinst, std::ptr::null());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                wd,
+                h,
+                a.hwnd,
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
             if hwnd.is_null() {
                 // No dialog of ours: the system's will do.
                 return MessageBoxW(a.hwnd, w(text).as_ptr(), title.as_ptr(), flags | MB_RTLREADING | MB_RIGHT);
@@ -3081,17 +3239,21 @@ mod dialog {
     }
 
     fn answer(i: usize) {
-        with(|s| s.answer = Some(match (s.yes_no, i) {
-            (true, 0) => IDYES,
-            (true, _) => IDNO,
-            _ => IDOK,
-        }));
+        with(|s| {
+            s.answer = Some(match (s.yes_no, i) {
+                (true, 0) => IDYES,
+                (true, _) => IDNO,
+                _ => IDOK,
+            })
+        });
     }
 
     fn paint(hwnd: HWND) {
         let a = app();
         let t = theme(a.light);
-        let Some((title, body, yes_no, warn, focus, hover)) = with(|s| (s.title.clone(), s.body.clone(), s.yes_no, s.warn, s.focus, s.hover)) else { return };
+        let Some((title, body, yes_no, warn, focus, hover)) = with(|s| (s.title.clone(), s.body.clone(), s.yes_no, s.warn, s.focus, s.hover)) else {
+            return;
+        };
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -3106,7 +3268,8 @@ mod dialog {
             let danger = if a.light { rgb(0xC2410C) } else { rgb(0xFDBA74) };
             SelectObject(dc, a.fonts.glyph);
             SetTextColor(dc, if warn { danger } else { t.accent });
-            let mut gr = RECT { left: rc.right - scale(PAD) - scale(26), top: scale(PAD), right: rc.right - scale(PAD), bottom: scale(PAD) + scale(26) };
+            let mut gr =
+                RECT { left: rc.right - scale(PAD) - scale(26), top: scale(PAD), right: rc.right - scale(PAD), bottom: scale(PAD) + scale(26) };
             draw_text(dc, if warn { "\u{E7BA}" } else { "\u{E946}" }, &mut gr, DT_CENTER | DT_VCENTER);
             SelectObject(dc, a.fonts.name);
             SetTextColor(dc, t.text);
@@ -3125,7 +3288,13 @@ mod dialog {
             for (i, r) in buttons(hwnd, yes_no).iter().enumerate() {
                 let primary = i == 0;
                 let fillc = match (primary, hover == Some(i)) {
-                    (true, _) => if warn && yes_no { danger } else { t.accent },
+                    (true, _) => {
+                        if warn && yes_no {
+                            danger
+                        } else {
+                            t.accent
+                        }
+                    }
                     (false, true) => t.hover,
                     (false, false) => t.chip,
                 };
@@ -3254,11 +3423,7 @@ mod settings_win {
     }
 
     fn current_drives_setting(drives: &[(qasd::sys::DriveInfo, bool)]) -> Vec<char> {
-        if drives.iter().all(|(_, on)| *on) {
-            Vec::new()
-        } else {
-            drives.iter().filter(|(_, on)| *on).map(|(d, _)| d.letter).collect()
-        }
+        if drives.iter().all(|(_, on)| *on) { Vec::new() } else { drives.iter().filter(|(_, on)| *on).map(|(d, _)| d.letter).collect() }
     }
 
     fn indexing_dirty(s: &State) -> bool {
@@ -3320,7 +3485,10 @@ mod settings_win {
 
         // Footer buttons (RTL: Save on right, Cancel to its left)
         out.push((Hit::Save, RECT { left: right - scale(BTN_W), top: y, right, bottom: y + scale(BTN_H) }));
-        out.push((Hit::Cancel, RECT { left: right - 2 * scale(BTN_W) - scale(10), top: y, right: right - scale(BTN_W) - scale(10), bottom: y + scale(BTN_H) }));
+        out.push((
+            Hit::Cancel,
+            RECT { left: right - 2 * scale(BTN_W) - scale(10), top: y, right: right - scale(BTN_W) - scale(10), bottom: y + scale(BTN_H) },
+        ));
         out
     }
 
@@ -3516,14 +3684,7 @@ mod settings_win {
                 return;
             }
         }
-        let cfg = qasd::config::Config {
-            preview: a.preview_on,
-            drives,
-            removable,
-            skip,
-            hotkey: label.clone(),
-            window_pos: a.window_pos,
-        };
+        let cfg = qasd::config::Config { preview: a.preview_on, drives, removable, skip, hotkey: label.clone(), window_pos: a.window_pos };
         if let Err(e) = cfg.save() {
             with(|s| {
                 s.error = Some(format!("تعذّر حفظ الإعدادات: {e}"));
@@ -3663,7 +3824,18 @@ mod settings_win {
                 match *hit {
                     Hit::Hotkey => {
                         round_fill(dc, r, t.input, scale(R));
-                        round_stroke(dc, r, if capturing { t.accent } else if hovered { t.sub } else { t.border }, scale(R));
+                        round_stroke(
+                            dc,
+                            r,
+                            if capturing {
+                                t.accent
+                            } else if hovered {
+                                t.sub
+                            } else {
+                                t.border
+                            },
+                            scale(R),
+                        );
                         SelectObject(dc, a.fonts.ui);
                         SetTextColor(dc, if capturing { t.accent } else { t.text });
                         let txt = if capturing { "اضغط الاختصار الجديد… (Esc للإلغاء)" } else { &hotkey_label };
@@ -3758,7 +3930,10 @@ mod settings_win {
                         return 0;
                     }
                     // Ignore lone modifier keys.
-                    if matches!(vk as u16, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) {
+                    if matches!(
+                        vk as u16,
+                        VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+                    ) {
                         return 0;
                     }
                     let mut mods = 0u32;
@@ -3930,8 +4105,13 @@ fn delete_item(i: usize) {
     let way = match qasd::clean::check(&path) {
         Ok(way) => way,
         Err(why) => {
-            ask(&format!("لا يمكن حذف «{name}»:
-{why}"), MB_OK | MB_ICONINFORMATION);
+            ask(
+                &format!(
+                    "لا يمكن حذف «{name}»:
+{why}"
+                ),
+                MB_OK | MB_ICONINFORMATION,
+            );
             return;
         }
     };
@@ -3942,11 +4122,14 @@ fn delete_item(i: usize) {
         Way::Link => "حذف الرابط وحده، لا ما يشير إليه",
     };
     let size = size.map_or_else(|| "غير معروف".to_string(), |n| ltr(&human_size(n)));
-    let text = format!("حذف «{name}»؟
+    let text = format!(
+        "حذف «{name}»؟
 
 المسار: {}
 الحجم: {size}
-الوجهة: {dest}", ltr(&path));
+الوجهة: {dest}",
+        ltr(&path)
+    );
     if ask(&text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return;
     }
@@ -3998,7 +4181,10 @@ fn uninstall(i: usize) {
     let a = app();
     let Some(p) = a.items.get(i).and_then(|it| it.program.clone()) else { return };
     let publisher = if p.publisher.is_empty() { String::new() } else { format!("\nالناشر: {}", p.publisher) };
-    let text = format!("إزالة «{}»؟{publisher}\n\nسيعمل مزيل البرنامج الرسمي، كما في إعدادات Windows. بعد انتهائه يعرض قصد ما قد يبقى منه لتختار ما تحذفه.", p.name);
+    let text = format!(
+        "إزالة «{}»؟{publisher}\n\nسيعمل مزيل البرنامج الرسمي، كما في إعدادات Windows. بعد انتهائه يعرض قصد ما قد يبقى منه لتختار ما تحذفه.",
+        p.name
+    );
     if ask(&text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return;
     }
@@ -4037,7 +4223,11 @@ fn uninstall(i: usize) {
             std::thread::sleep(Duration::from_secs(2));
             gone = !qasd::programs::installed(&p.key);
         }
-        let leftovers = if gone { qasd::programs::leftovers(&p).into_iter().map(|f| (dir_size(Path::new(&f)), f)).map(|(n, f)| (f, n)).collect() } else { Vec::new() };
+        let leftovers = if gone {
+            qasd::programs::leftovers(&p).into_iter().map(|f| (dir_size(Path::new(&f)), f)).map(|(n, f)| (f, n)).collect()
+        } else {
+            Vec::new()
+        };
         let u = Box::into_raw(Box::new(Uninstalled { name: p.name.clone(), gone, leftovers }));
         if unsafe { PostMessageW(hw as HWND, WM_UNINSTALLED, 0, u as isize) } == 0 {
             drop(unsafe { Box::from_raw(u) });
@@ -4126,11 +4316,20 @@ fn on_deleted(d: Box<Deleted>) {
         if r.skipped.len() > 12 {
             list.push(format!("… و{} غيرها", r.skipped.len() - 12));
         }
-        ask(&format!("{}
+        ask(
+            &format!(
+                "{}
 
 تُخطّي ما يلي لأنه مستخدم الآن أو بلا صلاحية:
-{}", a.status, list.join("
-")), MB_OK | MB_ICONINFORMATION);
+{}",
+                a.status,
+                list.join(
+                    "
+"
+                )
+            ),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 
@@ -4652,7 +4851,10 @@ fn main() {
     }
     // `qasdw --usage [folder]`: open on what takes the space (every drive).
     if let Some(i) = args.iter().position(|a| a == "--usage") {
-        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map_or_else(|| "/".to_string(), |p| String::from_utf8_lossy(&sys::from_user(p)).into_owned());
+        let dir = args
+            .get(i + 1)
+            .filter(|a| !a.starts_with("--"))
+            .map_or_else(|| "/".to_string(), |p| String::from_utf8_lossy(&sys::from_user(p)).into_owned());
         open_usage(dir);
     }
 
@@ -4693,7 +4895,10 @@ mod tests {
 
     #[test]
     fn file_url_decodes_spaces_and_arabic() {
-        assert_eq!(decode_file_url("file:///C:/Users/Ali%20H/Desktop/%D8%A7%D9%84%D9%85%D8%B3%D8%AA%D9%88%D8%AF%D8%B9").as_deref(), Some(r"C:\Users\Ali H\Desktop\المستودع"));
+        assert_eq!(
+            decode_file_url("file:///C:/Users/Ali%20H/Desktop/%D8%A7%D9%84%D9%85%D8%B3%D8%AA%D9%88%D8%AF%D8%B9").as_deref(),
+            Some(r"C:\Users\Ali H\Desktop\المستودع")
+        );
         assert_eq!(decode_file_url("https://example.com"), None);
     }
 

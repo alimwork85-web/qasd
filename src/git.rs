@@ -458,9 +458,8 @@ impl Git {
         let mut dirs = dirs;
         for (d, rec) in dirs.iter_mut() {
             let gi = [&r.root[..], b"/", d, if d.is_empty() { b"" } else { b"/" }, b".gitignore"].concat();
-            let fresh = std::fs::metadata(qasd::sys::os(&gi))
-                .and_then(|m| m.modified())
-                .is_ok_and(|m| m.elapsed().is_ok_and(|e| e < Duration::from_secs(5)));
+            let fresh =
+                std::fs::metadata(qasd::sys::os(&gi)).and_then(|m| m.modified()).is_ok_and(|m| m.elapsed().is_ok_and(|e| e < Duration::from_secs(5)));
             *rec |= fresh;
         }
         if dirs.iter().any(|(d, rec)| *rec && d.is_empty()) || dirs.len() > MAX_PATHSPECS {
@@ -654,10 +653,7 @@ fn glob_escape(p: &[u8]) -> Vec<u8> {
 fn git_bin() -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let pf = std::env::var_os("ProgramFiles").map_or_else(|| std::path::PathBuf::from(r"C:\Program Files"), Into::into);
-    std::env::split_paths(&path)
-        .chain([pf.join(r"Git\cmd"), pf.join(r"Git\bin")])
-        .map(|d| d.join("git.exe"))
-        .find(|g| g.is_file())
+    std::env::split_paths(&path).chain([pf.join(r"Git\cmd"), pf.join(r"Git\bin")]).map(|d| d.join("git.exe")).find(|g| g.is_file())
 }
 
 #[cfg(test)]

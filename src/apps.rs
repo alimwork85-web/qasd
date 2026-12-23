@@ -19,7 +19,10 @@ impl App {
 /// Every app in the Start menu.
 pub fn list() -> Vec<App> {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
-    use windows::Win32::UI::Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING};
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
+        SIGDN_PARENTRELATIVEPARSING,
+    };
     let name = |it: &IShellItem, k: SIGDN| unsafe {
         let p = it.GetDisplayName(k).ok()?;
         let s = p.to_string().ok();
@@ -57,7 +60,8 @@ pub fn rank(names: &[&str], q: &str) -> Vec<usize> {
     if !query.layout.is_empty() {
         forms.push(query.layout.clone());
     }
-    let forms: Vec<crate::Query> = forms.into_iter().map(|tokens| crate::Query { tokens, alt: Vec::new(), layout: Vec::new(), ..query.clone() }).collect();
+    let forms: Vec<crate::Query> =
+        forms.into_iter().map(|tokens| crate::Query { tokens, alt: Vec::new(), layout: Vec::new(), ..query.clone() }).collect();
     let mut hits: Vec<(i32, usize)> = names
         .iter()
         .enumerate()
@@ -143,7 +147,10 @@ mod tests {
 
     #[test]
     fn finds_by_name() {
-        let apps = vec![App { name: "الحاسبة".into(), id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into() }, App { name: "Paint".into(), id: "Microsoft.Paint_8wekyb3d8bbwe!App".into() }];
+        let apps = vec![
+            App { name: "الحاسبة".into(), id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into() },
+            App { name: "Paint".into(), id: "Microsoft.Paint_8wekyb3d8bbwe!App".into() },
+        ];
         assert_eq!(find(&apps, "الحاسبه", 4)[0].name, "الحاسبة");
         assert_eq!(find(&apps, "paint", 4)[0].target(), r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App");
         assert!(find(&apps, "zzzz", 4).is_empty());

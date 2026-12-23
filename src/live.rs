@@ -669,7 +669,8 @@ mod tests {
         push(b"local.bin", walk::KIND_FILE, 1000);
         push(b"cloud.bin", walk::KIND_FILE | walk::FLAG_CLOUD, 5000);
         push(b"link2.bin", walk::KIND_FILE | walk::FLAG_HARDLINK_DUP, 1000);
-        let root = Listing { id: 0, names: b"C:".to_vec(), ents: vec![RawEnt { name_off: 0, name_len: 2, kind: KIND_DIR, size: 0, mtime: 0, child: 1 }] };
+        let root =
+            Listing { id: 0, names: b"C:".to_vec(), ents: vec![RawEnt { name_off: 0, name_len: 2, kind: KIND_DIR, size: 0, mtime: 0, child: 1 }] };
         let dir = Listing { id: 1, names, ents };
         let live = Live::new(Index::build(vec![root, dir], 0, 0, b""));
         assert_eq!(live.tree_size(b"/C:"), 1000);

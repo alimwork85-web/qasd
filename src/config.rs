@@ -25,14 +25,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            preview: true,
-            drives: Vec::new(),
-            removable: true,
-            skip: Vec::new(),
-            hotkey: "Alt+Q".to_string(),
-            window_pos: None,
-        }
+        Self { preview: true, drives: Vec::new(), removable: true, skip: Vec::new(), hotkey: "Alt+Q".to_string(), window_pos: None }
     }
 }
 

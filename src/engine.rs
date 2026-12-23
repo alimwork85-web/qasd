@@ -377,7 +377,13 @@ impl Engine {
             if !found.is_empty() && found.len() + g.len() > file_limit {
                 break;
             }
-            found.extend(g.into_iter().map(|c| Found { path: crate::sys::os(&c.path), kind: c.kind, size: c.size, mtime: c.mtime, score: -(n as i32) }));
+            found.extend(g.into_iter().map(|c| Found {
+                path: crate::sys::os(&c.path),
+                kind: c.kind,
+                size: c.size,
+                mtime: c.mtime,
+                score: -(n as i32),
+            }));
         }
         Ok(found)
     }
@@ -635,12 +641,7 @@ fn default_skip() -> Vec<Vec<u8>> {
     if let Ok(v) = std::env::var("QASD_SKIP") {
         return v.split(';').filter(|s| !s.trim().is_empty()).map(|s| crate::sys::from_user(s.trim())).collect();
     }
-    crate::config::Config::load()
-        .skip
-        .into_iter()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| crate::sys::from_user(s.trim()))
-        .collect()
+    crate::config::Config::load().skip.into_iter().filter(|s| !s.trim().is_empty()).map(|s| crate::sys::from_user(s.trim())).collect()
 }
 
 /// Elevated (administrator): every folder can be listed.

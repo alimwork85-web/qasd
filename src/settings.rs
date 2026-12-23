@@ -51,31 +51,97 @@ macro_rules! setting {
 /// 55 pages shared by Windows 10 and Windows 11. URIs are the documented
 /// `ms-settings:` ones both versions open.
 pub static SETTINGS: &[Setting] = &[
-    setting!("الشاشة", "Display", "ms-settings:display", ["العرض", "شاشة العرض", "دقة الشاشة", "السطوع"], ["screen", "monitor", "resolution", "brightness"]),
-    setting!("الشبكة والإنترنت", "Network & internet", "ms-settings:network", ["الشبكة", "الإنترنت", "الاتصال", "حالة الشبكة"], ["network", "internet", "connection", "network status"]),
-    setting!("الواي فاي", "Wi-Fi", "ms-settings:network-wifi", ["الشبكة اللاسلكية", "اللاسلكي", "الإنترنت", "واي فاي"], ["wifi", "wireless", "wlan", "network", "internet"]),
+    setting!(
+        "الشاشة",
+        "Display",
+        "ms-settings:display",
+        ["العرض", "شاشة العرض", "دقة الشاشة", "السطوع"],
+        ["screen", "monitor", "resolution", "brightness"]
+    ),
+    setting!(
+        "الشبكة والإنترنت",
+        "Network & internet",
+        "ms-settings:network",
+        ["الشبكة", "الإنترنت", "الاتصال", "حالة الشبكة"],
+        ["network", "internet", "connection", "network status"]
+    ),
+    setting!(
+        "الواي فاي",
+        "Wi-Fi",
+        "ms-settings:network-wifi",
+        ["الشبكة اللاسلكية", "اللاسلكي", "الإنترنت", "واي فاي"],
+        ["wifi", "wireless", "wlan", "network", "internet"]
+    ),
     setting!("الشبكة السلكية", "Ethernet", "ms-settings:network-ethernet", ["الكابل", "اتصال سلكي", "الشبكة"], ["lan", "cable", "wired", "network"]),
     setting!("شبكة VPN", "VPN", "ms-settings:network-vpn", ["الشبكة الافتراضية", "اتصال آمن"], ["virtual private network", "vpn"]),
     setting!("الوكيل", "Proxy", "ms-settings:network-proxy", ["خادم الوكيل", "بروكسي", "الشبكة"], ["proxy server", "proxy"]),
     setting!("وضع الطيران", "Airplane mode", "ms-settings:network-airplanemode", ["الطيران", "قطع الاتصال"], ["flight mode", "airplane"]),
     setting!("البلوتوث", "Bluetooth", "ms-settings:bluetooth", ["بلوتوث", "الأجهزة", "الاقتران"], ["pair device", "bluetooth"]),
     setting!("الصوت", "Sound", "ms-settings:sound", ["السماعات", "مكبر الصوت", "مستوى الصوت"], ["speaker", "volume", "audio", "headphones"]),
-    setting!("أجهزة الصوت", "Sound devices", "ms-settings:sound-devices", ["السماعة", "الميكروفون", "مكبر الصوت"], ["speakers", "microphone", "output", "input"]),
+    setting!(
+        "أجهزة الصوت",
+        "Sound devices",
+        "ms-settings:sound-devices",
+        ["السماعة", "الميكروفون", "مكبر الصوت"],
+        ["speakers", "microphone", "output", "input"]
+    ),
     setting!("موفر البطارية", "Battery saver", "ms-settings:batterysaver", ["البطارية", "الطاقة", "توفير الطاقة"], ["battery", "power", "saver"]),
-    setting!("الطاقة والسكون", "Power & sleep", "ms-settings:powersleep", ["الطاقة", "السكون", "إيقاف التشغيل", "مهلة الشاشة"], ["power", "sleep", "shutdown", "screen timeout"]),
+    setting!(
+        "الطاقة والسكون",
+        "Power & sleep",
+        "ms-settings:powersleep",
+        ["الطاقة", "السكون", "إيقاف التشغيل", "مهلة الشاشة"],
+        ["power", "sleep", "shutdown", "screen timeout"]
+    ),
     setting!("تحديث Windows", "Windows Update", "ms-settings:windowsupdate", ["التحديثات", "تحديث النظام"], ["update", "updates", "windows update"]),
-    setting!("تطبيقات بدء التشغيل", "Startup apps", "ms-settings:startupapps", ["بدء التشغيل", "التطبيقات التلقائية"], ["startup", "boot", "autostart"]),
-    setting!("التطبيقات المثبتة", "Installed apps", "ms-settings:appsfeatures", ["البرامج", "إزالة تثبيت", "التطبيقات"], ["apps", "programs", "uninstall", "installed apps"]),
+    setting!(
+        "تطبيقات بدء التشغيل",
+        "Startup apps",
+        "ms-settings:startupapps",
+        ["بدء التشغيل", "التطبيقات التلقائية"],
+        ["startup", "boot", "autostart"]
+    ),
+    setting!(
+        "التطبيقات المثبتة",
+        "Installed apps",
+        "ms-settings:appsfeatures",
+        ["البرامج", "إزالة تثبيت", "التطبيقات"],
+        ["apps", "programs", "uninstall", "installed apps"]
+    ),
     setting!("الميزات الاختيارية", "Optional features", "ms-settings:optionalfeatures", ["الميزات", "إضافات Windows"], ["features", "optional"]),
-    setting!("التطبيقات الافتراضية", "Default apps", "ms-settings:defaultapps", ["البرامج الافتراضية", "فتح باستخدام"], ["default apps", "file associations", "open with"]),
+    setting!(
+        "التطبيقات الافتراضية",
+        "Default apps",
+        "ms-settings:defaultapps",
+        ["البرامج الافتراضية", "فتح باستخدام"],
+        ["default apps", "file associations", "open with"]
+    ),
     setting!("التخصيص", "Personalization", "ms-settings:personalization", ["المظهر", "إعدادات المظهر"], ["appearance", "personalize"]),
-    setting!("الخلفية", "Background", "ms-settings:personalization-background", ["خلفية سطح المكتب", "صورة الخلفية"], ["wallpaper", "background", "desktop"]),
-    setting!("الألوان", "Colors", "ms-settings:personalization-colors", ["لون التمييز", "الوضع الداكن", "الوضع الفاتح"], ["accent color", "dark mode", "light mode", "theme color"]),
+    setting!(
+        "الخلفية",
+        "Background",
+        "ms-settings:personalization-background",
+        ["خلفية سطح المكتب", "صورة الخلفية"],
+        ["wallpaper", "background", "desktop"]
+    ),
+    setting!(
+        "الألوان",
+        "Colors",
+        "ms-settings:personalization-colors",
+        ["لون التمييز", "الوضع الداكن", "الوضع الفاتح"],
+        ["accent color", "dark mode", "light mode", "theme color"]
+    ),
     setting!("السمات", "Themes", "ms-settings:themes", ["الثيمات", "المظهر"], ["theme", "themes"]),
     setting!("شاشة القفل", "Lock screen", "ms-settings:lockscreen", ["قفل الشاشة", "الشاشة"], ["lockscreen", "lock screen"]),
     setting!("شريط المهام", "Taskbar", "ms-settings:taskbar", ["أزرار شريط المهام", "شريط المهام"], ["taskbar"]),
     setting!("الإشعارات", "Notifications", "ms-settings:notifications", ["التنبيهات", "الإشعارات"], ["notifications", "alerts"]),
-    setting!("التركيز", "Focus assist", "ms-settings:quiethours", ["عدم الإزعاج", "الصمت", "التركيز"], ["focus", "quiet hours", "do not disturb", "dnd"]),
+    setting!(
+        "التركيز",
+        "Focus assist",
+        "ms-settings:quiethours",
+        ["عدم الإزعاج", "الصمت", "التركيز"],
+        ["focus", "quiet hours", "do not disturb", "dnd"]
+    ),
     setting!("الخصوصية", "Privacy", "ms-settings:privacy", ["الأذونات", "الخصوصية"], ["privacy", "permissions"]),
     setting!("الكاميرا", "Camera", "ms-settings:privacy-webcam", ["كاميرا", "كاميرا الويب"], ["camera", "webcam"]),
     setting!("الميكروفون", "Microphone", "ms-settings:privacy-microphone", ["ميكروفون", "المايك"], ["microphone", "mic"]),
@@ -83,29 +149,77 @@ pub static SETTINGS: &[Setting] = &[
     setting!("إمكانية الوصول", "Accessibility", "ms-settings:easeofaccess", ["سهولة الوصول", "الوصول"], ["accessibility", "ease of access"]),
     setting!("اللغة", "Language", "ms-settings:regionlanguage", ["اللغات", "لغة العرض"], ["language", "languages", "keyboard layout"]),
     setting!("لوحة المفاتيح", "Keyboard", "ms-settings:keyboard", ["الكيبورد", "لوحة المفاتيح"], ["keyboard", "keyboard shortcuts", "repeat delay"]),
-    setting!("التاريخ والوقت", "Date & time", "ms-settings:dateandtime", ["التاريخ", "الوقت", "المنطقة الزمنية"], ["date", "time", "time zone", "clock"]),
+    setting!(
+        "التاريخ والوقت",
+        "Date & time",
+        "ms-settings:dateandtime",
+        ["التاريخ", "الوقت", "المنطقة الزمنية"],
+        ["date", "time", "time zone", "clock"]
+    ),
     setting!("المنطقة", "Region", "ms-settings:regionformatting", ["التنسيق الإقليمي", "المنطقة"], ["region", "format", "locale"]),
-    setting!("التخزين", "Storage", "ms-settings:storagesense", ["مساحة التخزين", "مساحة القرص", "التخزين"], ["storage", "disk space", "storage sense"]),
+    setting!(
+        "التخزين",
+        "Storage",
+        "ms-settings:storagesense",
+        ["مساحة التخزين", "مساحة القرص", "التخزين"],
+        ["storage", "disk space", "storage sense"]
+    ),
     setting!("النظام", "System", "ms-settings:system", ["إعدادات النظام", "النظام"], ["system", "system settings"]),
-    setting!("حول", "About", "ms-settings:about", ["معلومات النظام", "حول الجهاز", "المواصفات"], ["about", "system info", "specifications", "device info"]),
+    setting!(
+        "حول",
+        "About",
+        "ms-settings:about",
+        ["معلومات النظام", "حول الجهاز", "المواصفات"],
+        ["about", "system info", "specifications", "device info"]
+    ),
     setting!("الاسترداد", "Recovery", "ms-settings:recovery", ["إعادة تعيين", "استرداد", "استعادة"], ["recovery", "reset pc", "advanced startup"]),
     setting!("التنشيط", "Activation", "ms-settings:activation", ["تنشيط Windows", "الترخيص"], ["activation", "license", "product key"]),
     setting!("الحسابات", "Accounts", "ms-settings:accounts", ["الحساب", "حسابات المستخدمين"], ["accounts", "user accounts"]),
-    setting!("خيارات تسجيل الدخول", "Sign-in options", "ms-settings:signinoptions", ["تسجيل الدخول", "كلمة المرور", "Windows Hello", "PIN"], ["sign in", "login", "password", "pin", "windows hello"]),
-    setting!("أمان Windows", "Windows Security", "ms-settings:windowsdefender", ["الحماية", "مكافح الفيروسات", "الأمان"], ["security", "defender", "antivirus", "firewall"]),
+    setting!(
+        "خيارات تسجيل الدخول",
+        "Sign-in options",
+        "ms-settings:signinoptions",
+        ["تسجيل الدخول", "كلمة المرور", "Windows Hello", "PIN"],
+        ["sign in", "login", "password", "pin", "windows hello"]
+    ),
+    setting!(
+        "أمان Windows",
+        "Windows Security",
+        "ms-settings:windowsdefender",
+        ["الحماية", "مكافح الفيروسات", "الأمان"],
+        ["security", "defender", "antivirus", "firewall"]
+    ),
     setting!("الفأرة", "Mouse", "ms-settings:mousetouchpad", ["الماوس", "المؤشر", "الفأرة"], ["mouse", "cursor", "pointer"]),
     setting!("لوحة اللمس", "Touchpad", "ms-settings:devices-touchpad", ["اللمس", "لوحة اللمس"], ["touchpad", "trackpad"]),
-    setting!("الطابعات والماسحات", "Printers & scanners", "ms-settings:printers", ["الطابعة", "الماسح الضوئي", "الطباعة"], ["printer", "scanner", "print"]),
+    setting!(
+        "الطابعات والماسحات",
+        "Printers & scanners",
+        "ms-settings:printers",
+        ["الطابعة", "الماسح الضوئي", "الطباعة"],
+        ["printer", "scanner", "print"]
+    ),
     setting!("الألعاب", "Gaming", "ms-settings:gaming-gamebar", ["Game Bar", "الألعاب", "إكس بوكس"], ["gaming", "game bar", "xbox"]),
     setting!("وضع الألعاب", "Game Mode", "ms-settings:gaming-gamemode", ["وضع اللعب", "الألعاب"], ["game mode", "gaming"]),
     setting!("إعدادات المطور", "Developer settings", "ms-settings:developers", ["المطور", "وضع المطور"], ["developer", "developer mode", "dev"]),
     setting!("تعدد المهام", "Multitasking", "ms-settings:multitasking", ["النوافذ", "تعدد المهام"], ["multitasking", "snap windows"]),
-    setting!("التوصيل إلى شاشة", "Projecting", "ms-settings:project", ["العرض", "العرض على شاشة", "شاشة خارجية", "التوصيل"], ["project", "projector", "second screen", "duplicate"]),
+    setting!(
+        "التوصيل إلى شاشة",
+        "Projecting",
+        "ms-settings:project",
+        ["العرض", "العرض على شاشة", "شاشة خارجية", "التوصيل"],
+        ["project", "projector", "second screen", "duplicate"]
+    ),
     setting!("المشاركة القريبة", "Nearby sharing", "ms-settings:nearbysharing", ["مشاركة الملفات", "المشاركة"], ["nearby sharing", "share files"]),
     setting!("الحافظة", "Clipboard", "ms-settings:clipboard", ["سجل الحافظة", "النسخ واللصق"], ["clipboard", "copy paste"]),
     setting!("استكشاف الأخطاء", "Troubleshoot", "ms-settings:troubleshoot", ["استكشاف الأخطاء وإصلاحها", "المشاكل"], ["troubleshoot", "fix problems"]),
     setting!("النسخ الاحتياطي", "Backup", "ms-settings:backup", ["نسخ احتياطي", "النسخ"], ["backup", "restore"]),
-    setting!("سطح المكتب البعيد", "Remote Desktop", "ms-settings:remotedesktop", ["الاتصال البعيد", "سطح المكتب البعيد"], ["remote desktop", "rdp", "remote connection"]),
+    setting!(
+        "سطح المكتب البعيد",
+        "Remote Desktop",
+        "ms-settings:remotedesktop",
+        ["الاتصال البعيد", "سطح المكتب البعيد"],
+        ["remote desktop", "rdp", "remote connection"]
+    ),
 ];
 
 /// Most settings a general search may show: normal file search stays first.

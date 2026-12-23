@@ -390,7 +390,9 @@ fn shortcuts(win: Option<&std::path::Path>) {
             "$s = New-Object -ComObject WScript.Shell; foreach ($d in [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) {{ $l = $s.CreateShortcut((Join-Path $d '{SHORTCUT}.lnk')); $l.TargetPath = '{w}'; $l.Arguments = '--show'; $l.IconLocation = '{w},0'; $l.Description = 'Qasd - {PUBLISHER}'; $l.Save() }}",
             w = w.display()
         ),
-        None => format!("foreach ($d in [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) {{ Remove-Item -LiteralPath (Join-Path $d '{SHORTCUT}.lnk') -ErrorAction SilentlyContinue }}"),
+        None => format!(
+            "foreach ($d in [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) {{ Remove-Item -LiteralPath (Join-Path $d '{SHORTCUT}.lnk') -ErrorAction SilentlyContinue }}"
+        ),
     };
     run_quiet("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]);
 }
