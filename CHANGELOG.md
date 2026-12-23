@@ -4,7 +4,7 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 ---
 
-## Next version (not released) / الإصدار القادم (لم يُنشر)
+## v0.13.0 — 2026-12-23
 
 ### English
 

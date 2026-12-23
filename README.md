@@ -16,6 +16,10 @@ Qasd is a Windows port of [fsearch](https://github.com/noahdunnagan/fsearch) (ma
 
 ---
 
+[![Qasd finding a misspelled file, previewing it and showing what fills the disk](assets/demo.gif)](https://github.com/alimwork85-web/qasd/releases/download/v0.13.0/qasd-demo.mp4)
+
+The files in the video are made up. Click it for the full-quality version.
+
 ## Contents
 
 - [Quick start](#quick-start)
