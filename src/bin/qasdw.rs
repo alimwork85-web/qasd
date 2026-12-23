@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus as gdip;
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
@@ -33,6 +34,7 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::{HIMAGELIST, ILD_NORMAL, ImageList_GetIcon};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Input::Pointer::GetPointerType;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -50,9 +52,17 @@ const WM_PREVIEW: u32 = WM_APP + 4;
 const WM_DELETED: u32 = WM_APP + 5;
 /// An uninstaller finished (lparam: Box<Uninstalled>).
 const WM_UNINSTALLED: u32 = WM_APP + 6;
+/// Draw the next frame of what is moving (from `pacer`, once per screen refresh).
+const WM_FRAME: u32 = WM_APP + 7;
+/// The first list of apps is ready.
+const WM_APPS: u32 = WM_APP + 8;
 const TIMER_RETRY: usize = 1;
-/// Frames of the short animations (the window coming in, bars, previews).
-const TIMER_ANIM: usize = 2;
+/// Results are late: show that work is going on.
+const TIMER_BUSY: usize = 2;
+/// The copied mark has been seen: fade it out.
+const TIMER_COPIED: usize = 3;
+/// After a menu or a question: is another program in front now?
+const TIMER_FRONT: usize = 4;
 const LIMIT: usize = 60;
 const MAX_ROWS: usize = 8;
 const CMD_SHOW: usize = 100;
@@ -71,6 +81,36 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// `QASD_TEST=name`: a copy run for testing next to the installed one. It has its own window
+/// class and lock, and no tray icon or global hotkey. (Its data and daemon follow LOCALAPPDATA.)
+fn test_name() -> Option<String> {
+    std::env::var("QASD_TEST").ok().filter(|v| !v.is_empty())
+}
+
+/// In a test copy, a number from the environment: `QASD_DPI=192`.
+fn test_dpi() -> Option<u32> {
+    test_name().and(std::env::var("QASD_DPI").ok()?.parse().ok())
+}
+
+/// In a test copy, a smaller screen: `QASD_SCREEN=1366x768`.
+fn test_screen() -> Option<(i32, i32)> {
+    let v = test_name().and(std::env::var("QASD_SCREEN").ok())?;
+    let (w, h) = v.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// The part of `mon` windows may use (without the taskbar).
+fn work_area(mon: HMONITOR) -> RECT {
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    unsafe { GetMonitorInfoW(mon, &mut mi) };
+    let mut r = mi.rcWork;
+    if let Some((w, h)) = test_screen() {
+        (r.right, r.bottom) = (r.right.min(r.left + w), r.bottom.min(r.top + h));
+    }
+    r
+}
+
 /// One result row.
 struct Item {
     /// As Windows shows it: C:\x\y.txt
@@ -84,8 +124,9 @@ struct Item {
     mtime: u32,
     /// A past search (shown while the box is empty): `name` is the query.
     history: bool,
-    /// Disk usage view: this row's part of its folder (0..1).
+    /// Disk usage view: this row's part of its folder (0..1), and the part its bar grows from.
     share: f32,
+    share_from: f32,
     /// An installed app: `path` is `shell:AppsFolder\<id>`.
     app: bool,
     /// A known cache folder, or inside one: safe to delete.
@@ -96,6 +137,41 @@ struct Item {
     calc: bool,
     /// A Windows Settings page: `path` is its `ms-settings:` URI.
     setting: Option<&'static qasd::settings::Setting>,
+    /// What a removed program left behind: `path` is the program's name.
+    leftover: bool,
+}
+
+/// What a key or a menu asks of a result. While the results of the text in the box are still
+/// on their way it waits for them, so it never acts on a row of the search before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Open {
+        reveal: bool,
+    },
+    RunAs,
+    /// Ctrl+1..9.
+    Nth(usize),
+    Copy,
+    Delete,
+    Usage,
+    Menu,
+}
+
+/// The one request waiting for results, and the search it was made for.
+#[derive(Default)]
+struct Pending(Option<(u64, Act)>);
+
+impl Pending {
+    fn ask(&mut self, seq: u64, act: Act) {
+        self.0 = Some((seq, act));
+    }
+    /// Results of `seq` arrived: what was asked of them. A request for another search is dropped.
+    fn due(&mut self, seq: u64) -> Option<Act> {
+        self.0.take().filter(|&(s, _)| s == seq).map(|(_, act)| act)
+    }
+    fn cancel(&mut self) {
+        self.0 = None;
+    }
 }
 
 struct Answer {
@@ -105,6 +181,8 @@ struct Answer {
     took: Duration,
     /// A disk usage answer: the folder (index form, `/C:/x`) and its total.
     usage: Option<(String, u64)>,
+    /// The error is only that the first index is still being built.
+    indexing: bool,
 }
 
 enum Job {
@@ -256,12 +334,14 @@ struct App {
     edit_brush: HBRUSH,
     items: Vec<Item>,
     sel: usize,
-    top: usize,
+    /// The first row shown; part of a row when a touchpad or a finger stops there.
+    top: f32,
     hover: Option<usize>,
     status: String,
     seq: u64,
     shown_seq: u64,
     jobs: Sender<Job>,
+    slow_jobs: Sender<Job>,
     icons: HashMap<String, i32>,
     images: HIMAGELIST,
     query: String,
@@ -292,6 +372,46 @@ struct App {
     explorer_dir: Option<String>,
     /// Setting the search box's text ourselves: not a search.
     quiet: bool,
+    /// A key pressed before its results arrived, and the arrow keys pressed meanwhile.
+    pending: Pending,
+    pending_move: isize,
+    /// The row clicked while older results were still shown.
+    picked: Option<String>,
+    /// What was in the box before disk usage took its place.
+    typed: String,
+    /// Where Alt+Left/Right led before the folder asked for, until it is shown.
+    usage_hist: Option<(Vec<String>, Vec<String>)>,
+    /// Messages that would change the rows under an open menu or question, kept until it closes.
+    held: Vec<(u32, LPARAM)>,
+    /// The folder last asked for in disk usage, until a search is.
+    usage_asked: Option<String>,
+    /// The result pressed last: a double-click opens it only if it is still under the mouse.
+    pressed: String,
+    /// The room windows have on this monitor.
+    work: RECT,
+    /// Where the window belongs: the left, width and top it was put at. Other sizes are placed from here.
+    anchor: (i32, i32, i32),
+    /// The scroll mark being dragged: where in it the mouse holds it.
+    bar_drag: Option<i32>,
+    touch: Option<Touch>,
+    last_tap: Option<(Instant, String)>,
+    /// The mouse is over the window.
+    mouse_in: bool,
+    /// Rows and buttons lighting up under the mouse, or fading after it.
+    glows: Vec<(Lit, Glide)>,
+    /// Programs removed lately that left folders behind.
+    leftovers: Vec<Uninstalled>,
+    /// The row just deleted, fading while the ones below close the gap.
+    gone_row: Option<(Instant, usize, Item)>,
+    /// The result just copied: since when its mark shows (or fades, when the last is true).
+    copied: Option<(Instant, String, bool)>,
+    /// The line under the search box: since when, while results are late.
+    busy: Option<Instant>,
+    /// The first index is still being built.
+    indexing: bool,
+    /// The disk usage map is wanted (Ctrl+M; remembered).
+    map_on: bool,
+    map_anim: Option<MapAnim>,
     /// The window coming in: when it started, and where it lands (top).
     show_anim: Option<(Instant, i32)>,
     /// The disk usage bars growing: since when.
@@ -318,6 +438,27 @@ struct App {
     snap_list: bool,
     /// Saved top-left window position (`None` = centered on cursor monitor).
     window_pos: Option<(i32, i32)>,
+    /// How wide (96 DPI) the window was when it was put there.
+    window_w: Option<i32>,
+}
+
+/// A finger on the results.
+struct Touch {
+    id: u32,
+    x: i32,
+    y: i32,
+    /// The list's first row when it came down.
+    top: f32,
+    moved: bool,
+    since: Instant,
+}
+
+/// What lights up under the mouse.
+#[derive(Clone, Copy, PartialEq)]
+enum Lit {
+    Row(usize),
+    Btn(Btn),
+    Bar,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -332,6 +473,8 @@ enum Btn {
     Chip(usize),
     /// In the disk usage view: a clickable breadcrumb segment.
     Crumb(usize),
+    /// In the disk usage view: show or hide the map.
+    Map,
 }
 
 /// Ready-made searches, one click each: (label, query). They only fill
@@ -351,7 +494,7 @@ const CHIPS_H: i32 = 40;
 /// The chips show while the box is empty (and not in the disk usage view).
 fn chips_shown() -> bool {
     let a = app();
-    a.usage.is_none() && a.query.trim().is_empty() && a.items.iter().all(|it| it.history)
+    a.usage.is_none() && a.query.trim().is_empty() && a.items.iter().all(|it| it.history || it.leftover)
 }
 
 /// Where the results start: under the search box, and the chips or breadcrumbs if shown.
@@ -381,8 +524,8 @@ fn crumb_rects() -> Vec<(RECT, String, String)> {
     let all = usage_crumbs(dir);
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(a.hwnd, &mut rc) };
-    let max_right = scale(WIDTH).min(rc.right) - scale(12);
-    let min_left = scale(12);
+    let max_right = rc.right - scale(12);
+    let min_left = map_btn_rect().right + scale(12);
     let avail = (max_right - min_left).max(scale(120));
     let (top, bottom) = (scale(HEAD) + scale(4), scale(HEAD) + scale(CHIPS_H) - scale(6));
     let sep_w = scale(16);
@@ -432,7 +575,7 @@ fn chip_rects() -> Vec<RECT> {
     let a = app();
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(a.hwnd, &mut rc) };
-    let mut right = scale(WIDTH).min(rc.right) - scale(12);
+    let mut right = rc.right - scale(12);
     let (top, bottom) = (scale(HEAD) + scale(2), scale(HEAD) + scale(CHIPS_H) - scale(8));
     let mut out = Vec::new();
     unsafe {
@@ -486,6 +629,22 @@ fn close_rect() -> RECT {
     RECT { left: right - scale(28), top, right, bottom: top + scale(28) }
 }
 
+/// The map button, at the left end of the breadcrumbs' strip (it shows only while a map would fit).
+fn map_btn_rect() -> RECT {
+    let a = app();
+    let (top, bottom) = (scale(HEAD) + scale(4), scale(HEAD) + scale(CHIPS_H) - scale(6));
+    if !map_fits() {
+        return RECT { left: 0, top, right: 0, bottom };
+    }
+    let w = unsafe {
+        let dc = GetDC(a.hwnd);
+        let w = text_w(dc, a.fonts.ui, MAP_LABEL) + scale(24 + CHIP_GLYPH);
+        ReleaseDC(a.hwnd, dc);
+        w
+    };
+    RECT { left: scale(12), top, right: scale(12) + w, bottom }
+}
+
 fn inside(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -496,10 +655,12 @@ fn btn_at(x: i32, y: i32) -> Option<Btn> {
         Some(Btn::Toggle)
     } else if inside(&usage_rect(), x, y) {
         Some(Btn::Usage)
-    } else if previewing() && inside(&close_rect(), x, y) {
+    } else if pane() == Pane::Preview && inside(&close_rect(), x, y) {
         Some(Btn::Close)
     } else if chips_shown() && y < head() {
         chip_rects().iter().position(|r| inside(r, x, y)).map(Btn::Chip)
+    } else if app().usage.is_some() && inside(&map_btn_rect(), x, y) {
+        Some(Btn::Map)
     } else if app().usage.is_some() && y >= scale(HEAD) && y < head() {
         crumb_rects().iter().position(|(r, _, _)| inside(r, x, y)).map(Btn::Crumb)
     } else {
@@ -533,6 +694,8 @@ const HIST_ROW: i32 = 38;
 const EMPTY_H: i32 = 110;
 const FOOT: i32 = 30;
 const PAD: i32 = 10;
+/// The least room left between the window and the screen's edges.
+const EDGE: i32 = 8;
 /// Corners: one radius for boxes, rows and buttons (as a diameter, 96 DPI);
 /// chips, tags and bars are pills.
 const R: i32 = 12;
@@ -548,7 +711,20 @@ fn daemon_exe() -> PathBuf {
 }
 
 fn worker(jobs: Receiver<Job>, hwnd: usize) {
-    let (mut apps, mut apps_at) = (Vec::new(), None);
+    // Listing the apps takes a while: on a thread of its own, while searches use the last list.
+    let apps = Arc::new(Mutex::new(Vec::new()));
+    let mut apps_at: Option<Instant> = None;
+    let (list_apps, asked) = std::sync::mpsc::channel::<()>();
+    let shared = apps.clone();
+    std::thread::spawn(move || {
+        while asked.recv().is_ok() {
+            let list = qasd::apps::list();
+            let first = std::mem::replace(&mut *shared.lock().unwrap(), list).is_empty();
+            if first {
+                unsafe { PostMessageW(hwnd as HWND, WM_APPS, 0, 0) };
+            }
+        }
+    });
     let (mut progs, mut progs_at): (Vec<qasd::programs::Program>, Option<Instant>) = (Vec::new(), None);
     let mut conn: Option<(Conn, BufReader<Conn>)> = None;
     let mut ask = |req: &Value| -> Result<Value, String> {
@@ -574,9 +750,9 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Warm => {
-                let _ = ask(&json!({"op": "status"}));
-                apps = qasd::apps::list();
+                let _ = list_apps.send(());
                 apps_at = Some(Instant::now());
+                let _ = ask(&json!({"op": "status"}));
             }
             Job::Opened(p) => {
                 let _ = ask(&json!({"op": "open", "path": p}));
@@ -585,8 +761,11 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                 let _ = ask(&json!({"op": "rebuild"}));
             }
             Job::Usage(seq, path) => {
+                if seq < LATEST.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let t = Instant::now();
-                let mut a = Answer { seq, items: Vec::new(), error: None, took: Duration::ZERO, usage: None };
+                let mut a = Answer { seq, items: Vec::new(), error: None, took: Duration::ZERO, usage: None, indexing: false };
                 match ask(&json!({"op": "usage", "path": path, "limit": 2000})) {
                     Ok(v) if v["ok"] == true => {
                         let dir = v["path"].as_str().unwrap_or("/").to_string();
@@ -602,7 +781,15 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                         }
                         a.usage = Some((dir, total));
                     }
-                    Ok(v) => a.error = Some(v["error"].as_str().unwrap_or("error").to_string()),
+                    // A folder it does not know: is there no index at all yet, or just not this folder?
+                    Ok(_) => match ask(&json!({"op": "status"})) {
+                        Ok(v) if v["ok"] == true => a.error = Some(format!("هذا المجلد ليس في الفهرس: {}", ltr(&sys::display(path.as_bytes())))),
+                        Ok(v) => {
+                            a.error = Some(v["error"].as_str().unwrap_or("error").to_string());
+                            a.indexing = true;
+                        }
+                        Err(e) => a.error = Some(e),
+                    },
                     Err(e) => a.error = Some(e),
                 }
                 a.took = t.elapsed();
@@ -616,7 +803,7 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                     continue;
                 }
                 let t = Instant::now();
-                let mut a = Answer { seq, items: Vec::new(), error: None, took: Duration::ZERO, usage: None };
+                let mut a = Answer { seq, items: Vec::new(), error: None, took: Duration::ZERO, usage: None, indexing: false };
                 if let Some(rest) = programs_query(&q) {
                     // Re-read after a few seconds: one may have just been removed.
                     if progs_at.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(5)) {
@@ -626,13 +813,13 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                     a.items = program_items(&progs, rest);
                 } else if !q.trim().is_empty() {
                     // shortcut: re-listed at most once a minute; an app installed just now shows within a minute.
-                    if apps_at.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(60)) {
-                        apps = qasd::apps::list();
+                    if !slow(&q) && apps_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                        let _ = list_apps.send(());
                         apps_at = Some(Instant::now());
                     }
                     match ask(&json!({"q": q, "limit": LIMIT, "boost": true, "cwd": sys::home()})) {
                         Ok(v) if v["ok"] == true => {
-                            let found = app_items(&apps, &q);
+                            let found = app_items(&apps.lock().unwrap(), &q);
                             let mut files = items(&v);
                             // An app's own Start menu shortcut would show twice.
                             files.retain(|f| {
@@ -642,7 +829,9 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                             a.items = assemble(calc_item(&q), found, files, setting_items(&q), &q);
                         }
                         Ok(v) => {
-                            a.error = Some(v["error"].as_str().unwrap_or("error").to_string());
+                            let e = v["error"].as_str().unwrap_or("error").to_string();
+                            a.indexing = e.starts_with("indexing"); // (other errors may quote what was typed)
+                            a.error = Some(e);
                             a.items = calc_item(&q).into_iter().chain(setting_items(&q)).collect();
                         }
                         Err(e) => {
@@ -676,11 +865,13 @@ fn item(path: &str, is_dir: bool) -> Item {
         mtime: 0,
         history: false,
         share: 0.0,
+        share_from: 0.0,
         app: false,
         cache,
         program: None,
         calc: false,
         setting: None,
+        leftover: false,
     }
 }
 
@@ -709,11 +900,13 @@ fn program_items(progs: &[qasd::programs::Program], q: &str) -> Vec<Item> {
                 mtime: 0,
                 history: false,
                 share: 0.0,
+                share_from: 0.0,
                 app: false,
                 cache: false,
                 program: Some(Box::new(p.clone())),
                 calc: false,
                 setting: None,
+                leftover: false,
             }
         })
         .collect()
@@ -732,11 +925,13 @@ fn app_items(apps: &[qasd::apps::App], q: &str) -> Vec<Item> {
             mtime: 0,
             history: false,
             share: 0.0,
+            share_from: 0.0,
             app: true,
             cache: false,
             program: None,
             calc: false,
             setting: None,
+            leftover: false,
         })
         .collect()
 }
@@ -753,11 +948,13 @@ fn calc_item(q: &str) -> Option<Item> {
         mtime: 0,
         history: false,
         share: 0.0,
+        share_from: 0.0,
         app: false,
         cache: false,
         program: None,
         calc: true,
         setting: None,
+        leftover: false,
     })
 }
 
@@ -779,11 +976,13 @@ fn setting_items(q: &str) -> Vec<Item> {
             mtime: 0,
             history: false,
             share: 0.0,
+            share_from: 0.0,
             app: false,
             cache: false,
             program: None,
             calc: false,
             setting: Some(s),
+            leftover: false,
         })
         .collect()
 }
@@ -1096,13 +1295,25 @@ fn history_items() -> Vec<Item> {
             mtime: 0,
             history: true,
             share: 0.0,
+            share_from: 0.0,
             app: false,
             cache: false,
             program: None,
             calc: false,
             setting: None,
+            leftover: false,
         })
         .collect()
+}
+
+/// `n` and its noun: 3 to 10 take the plural, 11 to 99 `many`, whole hundreds (and 1 or 2 over) `whole`.
+fn counted(n: u64, plural: &str, many: &str, whole: &str) -> String {
+    let noun = match n % 100 {
+        3..=10 => plural,
+        11..=99 => many,
+        _ => whole,
+    };
+    format!("{n} {noun}")
 }
 
 /// "3 نتائج": Arabic counted nouns, Western digits.
@@ -1111,8 +1322,7 @@ fn results_ar(n: usize) -> String {
         0 => "لا نتائج".into(),
         1 => "نتيجة واحدة".into(),
         2 => "نتيجتان".into(),
-        3..=10 => format!("{n} نتائج"),
-        _ => format!("{n} نتيجة"),
+        _ => counted(n as u64, "نتائج", "نتيجة", "نتيجة"),
     }
 }
 
@@ -1125,7 +1335,7 @@ fn edit_text(edit: HWND) -> String {
 
 /// A row's height (96 DPI): past searches are one line, so shorter.
 fn row_h() -> i32 {
-    if app().items.first().is_some_and(|it| it.history) { HIST_ROW } else { ROW }
+    if app().items.iter().any(|it| it.history) { HIST_ROW } else { ROW }
 }
 
 /// The empty state: something was searched and nothing came back.
@@ -1134,36 +1344,120 @@ fn nothing_found() -> bool {
     a.items.is_empty() && a.usage.is_none() && !a.query.trim().is_empty()
 }
 
-fn rows_shown() -> usize {
-    app().items.len().min(MAX_ROWS)
+/// Rows of `row` height that fit under `head` on a screen `screen` high (all at 96 DPI), at most MAX_ROWS.
+fn fit_rows(screen: i32, head: i32, row: i32) -> i32 {
+    ((screen - head - FOOT - PAD - 2 * EDGE) / row).clamp(2, MAX_ROWS as i32)
 }
 
-/// The preview pane shows: wanted, and a file (not a past search, a
-/// Settings page or the calculator) selected.
-fn previewing() -> bool {
+/// The room this monitor has, at 96 DPI.
+fn work_size() -> (i32, i32) {
     let a = app();
-    a.preview_on && a.items.get(a.sel).is_some_and(|it| !it.history && it.program.is_none() && !it.calc && it.setting.is_none())
+    let f = |v: i32| v * 96 / a.dpi as i32;
+    (f(a.work.right - a.work.left), f(a.work.bottom - a.work.top))
+}
+
+/// How many rows show at once.
+fn max_rows() -> usize {
+    fit_rows(work_size().1, head() * 96 / app().dpi as i32, row_h()) as usize
+}
+
+fn rows_shown() -> usize {
+    app().items.len().min(max_rows())
+}
+
+/// The list's last scroll position.
+fn max_top() -> f32 {
+    app().items.len().saturating_sub(max_rows()) as f32
+}
+
+/// What stands beside the results. One thing at a time: in the disk usage view the map
+/// takes the preview's place, so the window never needs room for both.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pane {
+    None,
+    Preview,
+    Map,
+}
+
+/// The widths of the results and of what stands beside them on a screen `avail` wide (96 DPI).
+/// Where both don't fit, the results take it all.
+fn columns(avail: i32, side: Pane) -> (i32, i32) {
+    let avail = avail - 2 * EDGE;
+    let both = (WIDTH + PREVIEW_W).min(avail);
+    match side {
+        Pane::None => (WIDTH.min(avail), 0),
+        _ if both < 800 => (WIDTH.min(avail), 0),
+        Pane::Preview => {
+            let side = (both - WIDTH).clamp(260, PREVIEW_W);
+            (both - side, side)
+        }
+        Pane::Map => (both - both * 4 / 9, both * 4 / 9),
+    }
+}
+
+fn map_fits() -> bool {
+    columns(work_size().0, Pane::Map).1 > 0
+}
+
+/// What the window makes room for: it depends on the view, never on the selected row,
+/// so the window keeps its width while you type and move.
+fn side() -> Pane {
+    let a = app();
+    let want = if a.usage.is_some() && a.map_on && map_fits() {
+        Pane::Map
+    } else if a.preview_on {
+        Pane::Preview
+    } else {
+        Pane::None
+    };
+    if columns(work_size().0, want).1 > 0 { want } else { Pane::None }
+}
+
+/// What shows beside the results now (nothing while there are none).
+fn pane() -> Pane {
+    if app().items.is_empty() { Pane::None } else { side() }
+}
+
+/// The results' width when something stands beside them.
+fn list_w() -> i32 {
+    scale(columns(work_size().0, side()).0)
+}
+
+fn side_w() -> i32 {
+    scale(columns(work_size().0, side()).1)
+}
+
+/// The selected result has a file (or an icon) to preview.
+fn has_preview(it: &Item) -> bool {
+    !it.history && !it.calc && it.setting.is_none() && !it.leftover
 }
 
 fn total_width() -> i32 {
-    scale(WIDTH) + if previewing() { scale(PREVIEW_W) } else { 0 }
+    list_w() + side_w()
 }
 
 fn window_height() -> i32 {
-    let a = app();
-    let mut rows = rows_shown() as i32;
-    if previewing() {
-        rows = rows.max(PREVIEW_ROWS);
-    }
+    let rows = rows_shown() as i32;
     let body = if rows > 0 {
-        rows * row_h() + PAD
+        let full = fit_rows(work_size().1, head() * 96 / app().dpi as i32, ROW);
+        let least = match pane() {
+            Pane::None => 0,
+            Pane::Preview => full.min(PREVIEW_ROWS) * ROW,
+            Pane::Map => full * ROW,
+        };
+        (rows * row_h()).max(least) + PAD
     } else if nothing_found() {
         EMPTY_H
     } else {
         0
     };
-    let foot = if a.query.trim().is_empty() && a.items.is_empty() { 0 } else { FOOT };
-    head() + scale(body + foot)
+    head() + scale(body + if has_foot() { FOOT } else { 0 })
+}
+
+/// The footer shows with results, a search, or something to say.
+fn has_foot() -> bool {
+    let a = app();
+    !(a.query.trim().is_empty() && a.items.is_empty() && a.status.is_empty())
 }
 
 fn clamp_to_work(x: i32, y: i32, w: i32, h: i32, wr: RECT) -> (i32, i32) {
@@ -1172,10 +1466,26 @@ fn clamp_to_work(x: i32, y: i32, w: i32, h: i32, wr: RECT) -> (i32, i32) {
     (x.clamp(wr.left, max_x), y.clamp(wr.top, max_y))
 }
 
+/// Where a window `w` by `h` goes, for the place (left, width, top) it belongs to: around the same
+/// middle, inside `wr`. The place itself never moves, so the same size always lands on the same spot.
+fn place_at((left, width, top): (i32, i32, i32), w: i32, h: i32, wr: RECT) -> (i32, i32) {
+    clamp_to_work(left + (width - w) / 2, top, w, h, wr)
+}
+
+/// The place of a window that was not put anywhere: centered, a quarter down.
+fn centered(wr: RECT) -> (i32, i32, i32) {
+    let wd = total_width();
+    (wr.left + (wr.right - wr.left - wd) / 2, wd, wr.top + (wr.bottom - wr.top) / 4)
+}
+
+/// Remember where the window was put (`pos`, with its width now), or forget it.
 fn save_window_pos(pos: Option<(i32, i32)>) {
-    app().window_pos = pos;
+    let a = app();
+    a.window_pos = pos;
+    a.window_w = pos.map(|_| total_width() * 96 / a.dpi as i32);
     let mut cfg = qasd::config::Config::load();
     cfg.window_pos = pos;
+    cfg.window_w = a.window_w;
     let _ = cfg.save();
 }
 
@@ -1186,36 +1496,31 @@ fn reset_window_pos() {
     if unsafe { IsWindowVisible(a.hwnd) } == 0 {
         return;
     }
-    let mon = unsafe { MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST) };
-    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    unsafe { GetMonitorInfoW(mon, &mut mi) };
-    let wr = mi.rcWork;
-    let (wd, h) = (total_width(), window_height());
-    let (x, y) = clamp_to_work(wr.left + (wr.right - wr.left - wd) / 2, wr.top + (wr.bottom - wr.top) / 4, wd, h, wr);
-    unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, y, wd, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    a.work = work_area(unsafe { MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST) });
+    a.anchor = centered(a.work);
     layout();
 }
 
-/// Size the window to its contents, keeping it centered where it is (clamped to its monitor).
+/// Size the window to its contents, around the place it belongs to.
 fn layout() {
     let a = app();
     let mut r: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(a.hwnd, &mut r) };
-    let mon = unsafe { MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST) };
-    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    unsafe { GetMonitorInfoW(mon, &mut mi) };
+    a.work = work_area(unsafe { MonitorFromWindow(a.hwnd, MONITOR_DEFAULTTONEAREST) });
     let (wd, h) = (total_width(), window_height());
-    // Mid-way through a resize or the window coming in, aim from where it is going, not where it is drawn.
-    let base = if a.win_t0.is_some() { a.win_to } else { r };
-    let top = if a.win_t0.is_some() { a.win_to.top } else { a.show_anim.map_or(r.top, |(_, top)| top) };
-    let (x, y) = clamp_to_work((base.left + base.right) / 2 - wd / 2, top, wd, h, mi.rcWork);
+    let (x, y) = place_at(a.anchor, wd, h, a.work);
     let to = RECT { left: x, top: y, right: x + wd, bottom: y + h };
     let visible = unsafe { IsWindowVisible(a.hwnd) } != 0;
-    if a.win_t0.is_some() && (to.left, to.right, to.bottom) == (a.win_to.left, a.win_to.right, a.win_to.bottom) {
+    let same = |p: &RECT, q: &RECT| (p.left, p.top, p.right, p.bottom) == (q.left, q.top, q.right, q.bottom);
+    // (while the window is coming in, anim_tick places the top)
+    let coming = a.show_anim.is_some();
+    if let Some((_, top)) = &mut a.show_anim {
+        *top = y;
+    }
+    if a.win_t0.is_some() && same(&to, &a.win_to) {
         // already on its way there
-    } else if visible && (r.left, r.right - r.left, r.bottom - r.top) != (x, wd, h) {
+    } else if visible && !same(&to, &RECT { top: if coming { y } else { r.top }, bottom: if coming { y + r.bottom - r.top } else { r.bottom }, ..r })
+    {
         // A new size glides from the one drawn now (anim_tick moves the window and the box).
         a.win_from = r;
         a.win_to = to;
@@ -1223,13 +1528,12 @@ fn layout() {
         anim_start();
     } else {
         a.win_t0 = None;
-        // (while coming in, anim_tick places the top)
-        let y = if a.show_anim.is_some() { r.top } else { y };
+        let y = if coming { r.top } else { y };
         unsafe { SetWindowPos(a.hwnd, std::ptr::null_mut(), x, y, wd, h, SWP_NOZORDER | SWP_NOACTIVATE) };
         place_edit(wd);
     }
-    // The preview pane appearing slides in from its side.
-    let pv = previewing();
+    // What stands beside the results slides in from its side.
+    let pv = pane() != Pane::None;
     if pv && !a.pane_shown && visible {
         a.pane_anim = Some(Instant::now());
         anim_start();
@@ -1248,16 +1552,13 @@ fn place_edit(wd: i32) {
 /// Ask for the selected file's preview, unless it is shown already.
 fn request_preview() {
     let a = app();
-    if !previewing() {
-        return;
-    }
-    let it = &a.items[a.sel];
+    let Some(it) = a.items.get(a.sel).filter(|it| pane() == Pane::Preview && has_preview(it)) else { return };
     if a.preview.as_ref().is_some_and(|p| p.path == it.path) {
         return;
     }
     a.preview_seq += 1;
     LATEST_PREVIEW.store(a.preview_seq, Ordering::Relaxed);
-    let _ = a.previews.send((a.preview_seq, it.path.clone(), it.is_dir, scale(PREVIEW_W - 40)));
+    let _ = a.previews.send((a.preview_seq, it.path.clone(), it.is_dir, side_w() - scale(40)));
 }
 
 fn on_preview(p: Box<Preview>) {
@@ -1283,16 +1584,56 @@ fn on_preview(p: Box<Preview>) {
 
 fn toggle_preview() {
     let a = app();
-    a.preview_on = !a.preview_on;
+    if !room_for(Pane::Preview) {
+        return;
+    }
+    if pane() == Pane::Map {
+        // The map is in its place: swap them.
+        a.map_on = false;
+        a.preview_on = true;
+    } else {
+        a.preview_on = !a.preview_on;
+    }
+    save_panes();
+}
+
+/// Is this screen wide enough for `what`? If not, say so rather than do nothing.
+fn room_for(what: Pane) -> bool {
+    let a = app();
+    let fits = columns(work_size().0, what).1 > 0;
+    if !fits {
+        a.status = "الشاشة أضيق من أن تتسع لها بجانب النتائج".into();
+        layout();
+    }
+    fits
+}
+
+/// Show or hide the disk usage map.
+fn toggle_map() {
+    let a = app();
+    if !room_for(Pane::Map) {
+        return;
+    }
+    a.map_on = !a.map_on;
+    a.pane_anim = (side() != Pane::None).then(Instant::now);
+    save_panes();
+}
+
+fn save_panes() {
+    let a = app();
     let mut cfg = qasd::config::Config::load();
     cfg.preview = a.preview_on;
+    cfg.map = a.map_on;
     let _ = cfg.save();
+    a.map_anim = None;
     layout();
+    anim_start();
     request_preview();
 }
 
 fn set_fonts(dpi: u32) {
     let a = app();
+    let dpi = test_dpi().unwrap_or(dpi);
     if a.dpi == dpi && !a.fonts.input.is_null() {
         return;
     }
@@ -1383,6 +1724,9 @@ fn show() {
     let a = app();
     a.hide_anim = None;
     a.win_t0 = None;
+    a.gone_row = None;
+    a.copied = None;
+    a.glows.clear();
     let fg = unsafe { GetForegroundWindow() };
     a.explorer_dir = active_explorer_dir(fg);
     let saved_mon = a.window_pos.and_then(|(px, py)| {
@@ -1397,9 +1741,7 @@ fn show() {
             unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
         }
     };
-    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    unsafe { GetMonitorInfoW(mon, &mut mi) };
+    a.work = work_area(mon);
     let (mut dx, mut dy) = (96u32, 96u32);
     unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
     set_fonts(dx);
@@ -1408,18 +1750,19 @@ fn show() {
         a.light = light;
         set_theme();
     }
-    let wr = mi.rcWork;
     let width = total_width();
     let height = window_height();
-    let (x, y) = match saved_mon {
-        Some((_, px, py)) => clamp_to_work(px, py, width, height, wr),
-        None => clamp_to_work(wr.left + (wr.right - wr.left - width) / 2, wr.top + (wr.bottom - wr.top) / 4, width, height, wr),
-    };
+    // (saved before 0.13 without a width: it was put there as wide as it is now)
+    a.anchor = saved_mon.map_or_else(|| centered(a.work), |(_, px, py)| (px, a.window_w.map_or(width, scale), py));
+    let (x, y) = place_at(a.anchor, width, height, a.work);
+    let anchor = a.anchor;
     unsafe {
         // Coming in: from transparent, 6px above where it lands.
         SetLayeredWindowAttributes(a.hwnd, 0, 0, LWA_ALPHA);
         SetWindowPos(a.hwnd, HWND_TOPMOST, x, y - scale(6), width, height, SWP_SHOWWINDOW);
     }
+    // (arriving on a screen of another zoom, WM_DPICHANGED took the place above for it)
+    a.anchor = anchor;
     a.show_anim = Some((Instant::now(), y));
     anim_start();
     layout();
@@ -1471,6 +1814,16 @@ fn veil(dc: HDC, r: &RECT, color: u32, alpha: u8) {
     }
 }
 
+/// `a` moved toward `b` by `f` (0..1), as colors.
+fn mix(a: u32, b: u32, f: f32) -> u32 {
+    let f = f.clamp(0.0, 1.0);
+    let ch = |s: u32| {
+        let (p, q) = (((a >> s) & 0xFF) as f32, ((b >> s) & 0xFF) as f32);
+        ((p + (q - p) * f).round() as u32) << s
+    };
+    ch(0) | ch(8) | ch(16)
+}
+
 /// What is left of an animation `ms` long started at `t0` (1 at the start, 0 when done), as 0..255.
 fn left_alpha(t0: Instant, ms: u64) -> u8 {
     ((1.0 - eased(t0, ms)) * 255.0) as u8
@@ -1512,8 +1865,20 @@ impl Glide {
 }
 const BARS_MS: u64 = 300;
 const PREVIEW_MS: u64 = 120;
+/// A row or a button lighting up under the mouse, and fading after it.
+const HOVER_MS: u64 = 110;
+/// A deleted row fading while the ones below close the gap.
+const DELETE_MS: u64 = 200;
+/// The map growing into a folder, or shrinking out of it.
+const MAP_MS: u64 = 240;
+/// The copied mark coming and going, and how long it stays in between.
+const COPIED_MS: u64 = 120;
+const COPIED_STAY_MS: u32 = 800;
+/// The line under the search box: late results show it, and one pass of it.
+const BUSY_AFTER_MS: u32 = 200;
+const BUSY_PASS_MS: u64 = 1300;
 
-/// One frame of whatever is moving; stops the timer when all are done.
+/// One frame of whatever is moving; the frames stop when all are done.
 fn anim_tick() {
     let a = app();
     if let Some((t0, from)) = a.hide_anim {
@@ -1535,7 +1900,7 @@ fn anim_tick() {
         let (f, t) = (a.win_from, a.win_to);
         let mix = |p: i32, q: i32| p + ((q - p) as f32 * e).round() as i32;
         let (w, h) = (mix(f.right - f.left, t.right - t.left), mix(f.bottom - f.top, t.bottom - t.top));
-        place = Some((mix(f.left, t.left), t.top, w, h));
+        place = Some((mix(f.left, t.left), mix(f.top, t.top), w, h));
         if f.right - f.left != t.right - t.left {
             place_edit(w);
         }
@@ -1581,21 +1946,205 @@ fn anim_tick() {
             a.preview_anim = None;
         }
     }
+    if let Some((t0, ..)) = a.gone_row {
+        redraw = true;
+        if eased(t0, DELETE_MS) >= 1.0 {
+            a.gone_row = None;
+        }
+    }
+    if let Some(an) = &a.map_anim {
+        redraw = true;
+        if eased(an.t0, MAP_MS) >= 1.0 {
+            a.map_anim = None;
+        }
+    }
+    // (between coming and going the copied mark stands still: no frames)
+    let mut marking = false;
+    if let Some((t0, _, leaving)) = a.copied {
+        marking = eased(t0, COPIED_MS) < 1.0;
+        redraw |= marking || t0.elapsed() < Duration::from_millis(COPIED_MS + 60);
+        if leaving && !marking {
+            a.copied = None;
+            redraw = true;
+        }
+    }
+    // (moving at the last frame counts: this one draws where it stops)
+    redraw |= a.glows.iter().any(|(_, g)| g.t0.is_some());
+    a.glows.retain_mut(|(_, g)| g.moving(HOVER_MS) || g.to > 0.0);
+    let lighting = a.glows.iter().any(|(_, g)| g.t0.is_some());
+    let busy = a.busy.is_some() && unsafe { IsWindowVisible(a.hwnd) } != 0;
     // Moving at the last frame: draw this one too, which is where it stops when it is done.
     redraw |= a.sel_glide.t0.is_some() || a.top_glide.t0.is_some();
     let gliding = a.sel_glide.moving(SEL_MS) | a.top_glide.moving(SCROLL_MS);
+    if a.top_glide.t0.is_some() {
+        // The list moves under a still mouse.
+        hover_here();
+    }
     if redraw {
         unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    } else if busy {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetClientRect(a.hwnd, &mut rc);
+            InvalidateRect(a.hwnd, &busy_strip(rc.right), 0);
+        }
     }
     let windowing = a.win_t0.is_some() || a.hide_anim.is_some() || a.pane_anim.is_some() || a.list_slide.is_some();
-    if a.show_anim.is_none() && a.bars_anim.is_none() && a.preview_anim.is_none() && !gliding && !windowing {
-        unsafe { KillTimer(a.hwnd, TIMER_ANIM) };
+    let listing = gliding || a.bars_anim.is_some() || a.gone_row.is_some() || marking || lighting || busy;
+    if a.show_anim.is_none() && a.preview_anim.is_none() && a.map_anim.is_none() && !listing && !windowing {
+        MOVING.store(false, Ordering::Release);
     }
 }
 
-/// Start the frames (about 120 a second; GDI is cheap at this size).
+/// Something is moving: `pacer` sends frames.
+static MOVING: AtomicBool = AtomicBool::new(false);
+/// A frame is on its way or being drawn: no other until it is done.
+static FRAME_DUE: AtomicBool = AtomicBool::new(false);
+static PACER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+/// A frame for each refresh of the screen while something moves, asleep the rest of the time.
+/// (A timer runs at its own beat, about 64 a second at best, so some refreshes show the same
+/// frame twice.)
+fn pacer(hwnd: usize) {
+    loop {
+        while !MOVING.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+        let t = Instant::now();
+        // It returns at once when nothing is being composed (the screen is off).
+        if unsafe { DwmFlush() } != 0 || t.elapsed() < Duration::from_millis(1) {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        if !FRAME_DUE.swap(true, Ordering::AcqRel) && unsafe { PostMessageW(hwnd as HWND, WM_FRAME, 0, 0) } == 0 {
+            FRAME_DUE.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Start the frames.
 fn anim_start() {
-    unsafe { SetTimer(app().hwnd, TIMER_ANIM, 8, None) };
+    if !MOVING.swap(true, Ordering::AcqRel)
+        && let Some(t) = PACER.get()
+    {
+        t.unpark();
+    }
+}
+
+/// The row or button under the mouse is this one now: it lights up, and the one before fades.
+fn set_hover(row: Option<usize>, btn: Option<Btn>, bar: bool) {
+    let a = app();
+    a.hover = row;
+    a.hover_btn = btn;
+    let now: Vec<Lit> = [row.map(Lit::Row), btn.map(Lit::Btn), bar.then_some(Lit::Bar)].into_iter().flatten().collect();
+    let mut moved = false;
+    for (lit, g) in &mut a.glows {
+        moved |= g.aim(if now.contains(lit) { 1.0 } else { 0.0 }, HOVER_MS);
+    }
+    for lit in now {
+        if !a.glows.iter().any(|(l, _)| *l == lit) {
+            let mut g = Glide::at(0.0);
+            g.aim(1.0, HOVER_MS);
+            a.glows.push((lit, g));
+            moved = true;
+        }
+    }
+    if moved {
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+        anim_start();
+    }
+}
+
+/// How lit a row or a button is, 0..1.
+fn lit(what: Lit) -> f32 {
+    app().glows.iter().find(|(l, _)| *l == what).map_or(0.0, |(_, g)| g.now(HOVER_MS))
+}
+
+/// New rows: none of them is under the mouse until it moves.
+fn unhover_rows() {
+    let a = app();
+    a.hover = None;
+    a.glows.retain(|(l, _)| !matches!(l, Lit::Row(_)));
+}
+
+fn hover_at(x: i32, y: i32) {
+    let bar = bar_at(x, y) || app().bar_drag.is_some();
+    set_hover(if bar { None } else { item_at(x, y) }, btn_at(x, y), bar);
+}
+
+/// Light what is under the mouse, which did not move itself.
+fn hover_here() {
+    let a = app();
+    if a.mouse_in && a.bar_drag.is_none() {
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut p);
+            ScreenToClient(a.hwnd, &mut p);
+        }
+        hover_at(p.x, p.y);
+    }
+}
+
+/// Results are asked for: if they take long, say so (`TIMER_BUSY`).
+fn expect_results() {
+    let a = app();
+    if a.busy.is_none() {
+        unsafe { SetTimer(a.hwnd, TIMER_BUSY, BUSY_AFTER_MS, None) };
+    }
+}
+
+/// The line under the search box, on or off.
+fn set_busy(on: bool) {
+    let a = app();
+    unsafe { KillTimer(a.hwnd, TIMER_BUSY) };
+    if on && a.busy.is_none() {
+        a.busy = Some(Instant::now());
+        anim_start();
+    } else if !on && a.busy.take().is_some() {
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    }
+}
+
+/// While a menu, a question or a drag is up: losing focus to it doesn't hide the window, and
+/// messages that would change the rows wait. Dropped, it lets them in, and hides the window if
+/// another program was brought to the front meanwhile.
+struct Modal(bool);
+
+impl Modal {
+    fn new() -> Modal {
+        Modal(std::mem::replace(&mut app().menu_up, true))
+    }
+}
+
+impl Drop for Modal {
+    fn drop(&mut self) {
+        let a = app();
+        a.menu_up = self.0;
+        if self.0 {
+            return;
+        }
+        for (msg, lp) in std::mem::take(&mut a.held) {
+            unsafe { PostMessageW(a.hwnd, msg, 0, lp) };
+        }
+        hide_if_behind();
+        // (the click that closed the menu may still be on its way to the other program)
+        unsafe { SetTimer(a.hwnd, TIMER_FRONT, 150, None) };
+    }
+}
+
+/// Another program's window is in front.
+fn behind() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        !fg.is_null() && pid != windows_sys::Win32::System::Threading::GetCurrentProcessId()
+    }
+}
+
+fn hide_if_behind() {
+    if !app().menu_up && behind() {
+        hide();
+    }
 }
 
 /// Fades out quickly, then hides (anim_tick); show() during the fade takes it back.
@@ -1609,6 +2158,11 @@ fn hide() {
         alpha = (eased(t0, SHOW_MS) * 255.0) as u8;
     }
     a.hide_anim = Some((Instant::now(), alpha));
+    a.pending.cancel();
+    a.bar_drag = None;
+    a.touch = None;
+    set_busy(false);
+    unsafe { KillTimer(a.hwnd, TIMER_RETRY) };
     anim_start();
 }
 
@@ -1653,9 +2207,66 @@ fn set_theme() {
 fn search() {
     let a = app();
     a.query = edit_text(a.edit);
+    a.usage_asked = None;
+    next_seq();
+    let jobs = if slow(&a.query) { &a.slow_jobs } else { &a.jobs };
+    let _ = jobs.send(Job::Search(a.seq, a.query.clone()));
+}
+
+/// `dupe:` reads files, for as long as it takes: it has a worker of its own, so the next search doesn't wait for it.
+fn slow(q: &str) -> bool {
+    q.to_lowercase().split_whitespace().any(|x| x.starts_with("dupe:") || x.starts_with("dupes:"))
+}
+
+/// A new request to the worker: what the last one's results were waited for is off.
+fn next_seq() {
+    let a = app();
+    expect_results();
+    unsafe { KillTimer(a.hwnd, TIMER_RETRY) };
+    a.pending.cancel();
+    a.pending_move = 0;
+    a.picked = None;
     a.seq += 1;
     LATEST.store(a.seq, Ordering::Relaxed);
-    let _ = a.jobs.send(Job::Search(a.seq, a.query.clone()));
+}
+
+/// Ask again for what the unfinished index could not answer, keeping the key that waits for it.
+fn retry() {
+    let a = app();
+    let (waiting, picked) = (a.pending.0.take(), a.picked.take());
+    match a.usage_asked.clone() {
+        Some(dir) => open_usage(dir),
+        None => search(),
+    }
+    if let Some((_, act)) = waiting {
+        a.pending.ask(a.seq, act);
+    }
+    a.picked = picked;
+}
+
+/// The rows shown are not (yet) those of the text in the box.
+fn stale() -> bool {
+    app().seq != app().shown_seq
+}
+
+/// Do `act` on the selected result: at once, or when the results of what is typed arrive.
+fn act(act: Act) {
+    let a = app();
+    if stale() {
+        a.pending.ask(a.seq, act);
+        return;
+    }
+    let i = a.sel;
+    match act {
+        Act::Open { reveal } => open(i, reveal),
+        Act::RunAs if a.items.get(i).is_some_and(runnable) => run_as_admin(i),
+        Act::RunAs => open(i, false),
+        Act::Nth(n) => quick_launch(n),
+        Act::Copy => copy_path(i),
+        Act::Delete => delete_selected(),
+        Act::Usage => usage_of_selection(),
+        Act::Menu => context_menu(i, None),
+    }
 }
 
 fn on_results(mut ans: Box<Answer>) {
@@ -1664,17 +2275,49 @@ fn on_results(mut ans: Box<Answer>) {
         return;
     }
     a.shown_seq = ans.seq;
+    a.indexing = ans.indexing;
     unsafe { KillTimer(a.hwnd, TIMER_RETRY) };
+    if a.indexing {
+        // The very first index is still being built: try again shortly.
+        unsafe { SetTimer(a.hwnd, TIMER_RETRY, 1000, None) };
+    }
+    set_busy(a.indexing);
+    let failed_usage = ans.error.is_some() && a.usage_asked.is_some();
+    if failed_usage && (a.usage.is_some() || !a.query.trim().is_empty()) {
+        // The folder can't be shown: stay where we are, and say why.
+        if let Some((back, fwd)) = a.usage_hist.take_if(|_| !ans.indexing) {
+            (a.usage_back, a.usage_fwd) = (back, fwd);
+        }
+        a.usage_dir = 2;
+        a.usage_select = None;
+        a.pending.cancel();
+        a.status = failure(&ans);
+        layout();
+        return;
+    }
+    a.usage_hist = None;
+    let map_before = if pane() == Pane::Map { map_tiles() } else { Vec::new() };
+    let from = a.usage.take().map(|(dir, _)| dir);
     a.usage = ans.usage.take();
-    if let Some((dir, total)) = a.usage.clone()
-        && ans.error.is_none()
-    {
+    a.gone_row = None;
+    a.copied = None;
+    a.top = 0.0;
+    a.sel = 0;
+    a.snap_list = true;
+    unhover_rows();
+    if let Some((dir, total)) = a.usage.clone() {
         // The disk usage view: largest first, the folder said below.
+        // An empty box, so Backspace goes up a level; what was typed is back when the view closes.
+        if from.is_none() {
+            a.typed = std::mem::take(&mut a.query);
+        }
+        set_box("");
         a.items = std::mem::take(&mut ans.items);
         a.bars_anim = Some(Instant::now());
         if a.usage_dir != 2 {
             a.list_slide = Some((Instant::now(), a.usage_dir));
         }
+        a.map_anim = from.map(|cur| MapAnim::new(&cur, &dir, map_before));
         a.usage_dir = 2;
         anim_start();
         let place = if dir == "/" { "كل الأقراص".to_string() } else { sys::display(dir.as_bytes()) };
@@ -1682,46 +2325,48 @@ fn on_results(mut ans: Box<Answer>) {
         a.status = format!("{}  ·  {}  ·  {}", items_ar(a.items.len()), ltr(&human_size(total)), ltr(&place));
         let back = a.usage_select.take();
         a.sel = back.and_then(|n| a.items.iter().position(|it| it.name.trim_end_matches('\\') == n)).unwrap_or(0);
-        a.top = 0;
-        ensure_visible();
-        a.snap_list = true;
-        a.hover = None;
-        layout();
-        request_preview();
-        return;
+    } else if ans.error.is_some() {
+        a.status = failure(&ans);
+        // The local calculator and Settings rows still work while the index is unavailable.
+        a.items = if failed_usage && !a.indexing { history_items() } else { ans.items };
+    } else if a.query.trim().is_empty() {
+        a.items = leftover_items("");
+        a.items.extend(history_items());
+        a.status = if a.items.iter().any(|it| it.history) { "عمليات البحث الأخيرة".into() } else { String::new() };
+    } else if let Some(words) = programs_query(&a.query) {
+        a.items = leftover_items(words);
+        a.status = format!("{}  ·  تطبيقات المتجر لا تظهر هنا: أزلها من إعدادات Windows", programs_ar(ans.items.len()));
+        a.items.extend(ans.items);
+    } else {
+        a.items = ans.items;
+        a.status = format!("{}  ·  {}", results_ar(a.items.len()), ltr(&format!("{:.1} ms", ans.took.as_secs_f64() * 1000.0)));
     }
-    match ans.error.take() {
-        Some(e) => {
-            // The very first index is still being built: try again shortly.
-            if e.contains("index") || e.contains("listed") {
-                a.status = format!("جارٍ فهرسة الأقراص لأول مرة… ({e})");
-                unsafe { SetTimer(a.hwnd, TIMER_RETRY, 1000, None) };
-            } else {
-                a.status = e;
-            }
-            // The local calculator and Settings rows still work while the
-            // index is unavailable.
-            a.items = ans.items;
-        }
-        None if a.query.trim().is_empty() => {
-            a.items = history_items();
-            a.status = if a.items.is_empty() { String::new() } else { "عمليات البحث الأخيرة".into() };
-        }
-        None if programs_query(&a.query).is_some() => {
-            a.items = ans.items;
-            a.status = format!("{}  ·  تطبيقات المتجر لا تظهر هنا: أزلها من إعدادات Windows", programs_ar(a.items.len()));
-        }
-        None => {
-            a.items = ans.items;
-            a.status = format!("{}  ·  {}", results_ar(a.items.len()), ltr(&format!("{:.1} ms", ans.took.as_secs_f64() * 1000.0)));
+    // A row clicked meanwhile stays the selected one; if it is gone, so is what was asked of it.
+    if let Some(p) = a.picked.clone().filter(|_| !(a.indexing && a.items.is_empty())) {
+        a.picked = None;
+        match a.items.iter().position(|it| it.path == p) {
+            Some(i) => a.sel = i,
+            None => a.pending.cancel(),
         }
     }
-    a.sel = 0;
-    a.top = 0;
-    a.snap_list = true;
-    a.hover = None;
+    // The arrow keys pressed while these were on their way count from here.
+    a.sel = a.sel.saturating_add_signed(a.pending_move).min(a.items.len().saturating_sub(1));
+    a.pending_move = 0;
+    ensure_visible();
     layout();
     request_preview();
+    if a.indexing && a.items.is_empty() {
+        return; // (the request waits for the index too)
+    }
+    if let Some(x) = a.pending.due(a.seq) {
+        act(x);
+    }
+}
+
+/// What to say when there are no results because of an error.
+fn failure(ans: &Answer) -> String {
+    let e = ans.error.as_deref().unwrap_or_default();
+    if ans.indexing { format!("جارٍ فهرسة الأقراص لأول مرة… ({})", ltr(e)) } else { e.to_string() }
 }
 
 /// `s` as a left-to-right run in right-to-left text (LRE ... PDF: GDI
@@ -1736,8 +2381,16 @@ fn programs_ar(n: usize) -> String {
         0 => "لا برامج".into(),
         1 => "برنامج واحد".into(),
         2 => "برنامجان".into(),
-        3..=10 => format!("{n} برامج"),
-        _ => format!("{n} برنامجاً"),
+        _ => counted(n as u64, "برامج", "برنامجاً", "برنامج"),
+    }
+}
+
+/// "3 مجلدات": Arabic counted nouns, Western digits.
+fn folders_ar(n: usize) -> String {
+    match n {
+        1 => "مجلد واحد".into(),
+        2 => "مجلدان".into(),
+        _ => counted(n as u64, "مجلدات", "مجلداً", "مجلد"),
     }
 }
 
@@ -1747,8 +2400,7 @@ fn items_ar(n: usize) -> String {
         0 => "فارغ".into(),
         1 => "عنصر واحد".into(),
         2 => "عنصران".into(),
-        3..=10 => format!("{n} عناصر"),
-        _ => format!("{n} عنصراً"),
+        _ => counted(n as u64, "عناصر", "عنصراً", "عنصر"),
     }
 }
 
@@ -1756,14 +2408,22 @@ fn items_ar(n: usize) -> String {
 fn open_usage(dir: String) {
     let a = app();
     a.usage_dir = a.usage.as_ref().map_or(2, |(cur, _)| usage_side(cur, &dir));
-    // An empty box, so Backspace goes up a level (without searching).
-    a.quiet = true;
-    unsafe { SetWindowTextW(a.edit, w("").as_ptr()) };
-    a.quiet = false;
-    a.query.clear();
-    a.seq += 1;
-    LATEST.store(a.seq, Ordering::Relaxed);
+    next_seq();
+    a.usage_asked = Some(dir.clone());
     let _ = a.jobs.send(Job::Usage(a.seq, dir));
+}
+
+/// Put `text` in the box without searching for it, the caret after it.
+fn set_box(text: &str) {
+    let a = app();
+    let n = text.encode_utf16().count();
+    a.quiet = true;
+    unsafe {
+        SetWindowTextW(a.edit, w(text).as_ptr());
+        SendMessageW(a.edit, EM_SETSEL, n, n as isize);
+    }
+    a.quiet = false;
+    a.query = text.to_string();
 }
 
 /// The side a folder's list comes in from, after `cur`: deeper -1 (the left, where the path
@@ -1781,9 +2441,20 @@ fn usage_side(cur: &str, dir: &str) -> i32 {
     }
 }
 
+/// The visited folders as they are, to go back to if the folder asked for can't be shown.
+fn keep_usage_hist() {
+    let a = app();
+    // (asked for another before the last one came: that one was never visited)
+    if let Some((back, fwd)) = a.usage_hist.take() {
+        (a.usage_back, a.usage_fwd) = (back, fwd);
+    }
+    a.usage_hist = Some((a.usage_back.clone(), a.usage_fwd.clone()));
+}
+
 /// Navigate to `dir` in disk usage, recording the previous folder in back history.
 fn navigate_usage(dir: String) {
     let a = app();
+    keep_usage_hist();
     if let Some((cur, _)) = &a.usage
         && *cur != dir
     {
@@ -1800,6 +2471,7 @@ fn usage_of_selection() {
         Some(it) if it.is_dir && !it.history => String::from_utf8_lossy(&sys::from_user(&it.path)).into_owned(),
         _ => a.explorer_dir.clone().unwrap_or_else(|| "/".to_string()),
     };
+    a.usage_hist = None;
     a.usage_back.clear();
     a.usage_fwd.clear();
     open_usage(dir);
@@ -1824,6 +2496,7 @@ fn usage_up() {
 /// Alt+Left in disk usage: go to the previous visited folder.
 fn usage_back() {
     let a = app();
+    keep_usage_hist();
     let Some(prev) = a.usage_back.pop() else { return };
     if let Some((cur, _)) = &a.usage {
         a.usage_fwd.push(cur.clone());
@@ -1834,6 +2507,7 @@ fn usage_back() {
 /// Alt+Right in disk usage: go forward in visited folders.
 fn usage_forward() {
     let a = app();
+    keep_usage_hist();
     let Some(next) = a.usage_fwd.pop() else { return };
     if let Some((cur, _)) = &a.usage {
         a.usage_back.push(cur.clone());
@@ -1844,6 +2518,7 @@ fn usage_forward() {
 /// F5 in disk usage: re-query the current folder from the live index.
 fn usage_refresh() {
     if let Some((dir, _)) = app().usage.clone() {
+        keep_usage_hist();
         open_usage(dir);
     }
 }
@@ -1852,8 +2527,14 @@ fn usage_refresh() {
 fn exit_usage() {
     let a = app();
     a.usage = None;
+    a.map_anim = None;
+    a.usage_hist = None;
     a.usage_back.clear();
     a.usage_fwd.clear();
+    let typed = std::mem::take(&mut a.typed);
+    if edit_text(a.edit).is_empty() {
+        set_box(&typed);
+    }
     search();
 }
 
@@ -1871,23 +2552,107 @@ fn apply_history(i: usize) {
 
 fn ensure_visible() {
     let a = app();
-    if a.sel < a.top {
-        a.top = a.sel;
-    } else if a.sel >= a.top + MAX_ROWS {
-        a.top = a.sel + 1 - MAX_ROWS;
+    let (sel, rows) = (a.sel as f32, max_rows() as f32);
+    a.top = a.top.clamp((sel + 1.0 - rows).max(0.0), sel).min(max_top());
+}
+
+/// Scroll the list to `top`: gliding, or (following a finger, a touchpad or the scroll mark) at once.
+fn scroll_to(top: f32, glide: bool) {
+    let a = app();
+    a.top = top.clamp(0.0, max_top());
+    if !glide {
+        a.top_glide = Glide::at(a.top);
+        hover_here();
+    }
+    unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+}
+
+/// How many rows a wheel message scrolls: three for a notch, and that part of it for a
+/// touchpad's small steps. Rows are fractions, so small steps add up instead of rounding up.
+fn wheel_rows(delta: i32) -> f32 {
+    -delta as f32 / WHEEL_DELTA as f32 * 3.0
+}
+
+/// The scroll mark at the list's edge: its track's top and height, then its own.
+fn bar_geom() -> Option<(i32, i32, i32, i32)> {
+    let (n, rows) = (app().items.len(), max_rows());
+    if n <= rows {
+        return None;
+    }
+    let track = rows as i32 * scale(row_h());
+    let h = (track * rows as i32 / n as i32).max(scale(28));
+    let top = head() + scale(PAD) / 2;
+    Some((top, track, top + ((track - h) as f32 * app().top_glide.now(SCROLL_MS) / max_top()).round() as i32, h))
+}
+
+/// The list's right edge.
+fn list_right() -> i32 {
+    if pane() != Pane::None {
+        return list_w();
+    }
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(app().hwnd, &mut rc) };
+    rc.right
+}
+
+/// Is the scroll mark's strip at this client point?
+fn bar_at(x: i32, y: i32) -> bool {
+    let right = list_right();
+    bar_geom().is_some_and(|(top, h, ..)| x >= right - scale(12) && x < right && y >= top && y < top + h)
+}
+
+/// Drag the scroll mark so that `y` holds it `grip` below its top.
+fn drag_bar(y: i32, grip: i32) {
+    if let Some((top, track, _, h)) = bar_geom() {
+        scroll_to((y - grip - top) as f32 / (track - h).max(1) as f32 * max_top(), false);
     }
 }
 
 fn move_sel(d: isize) {
     let a = app();
+    if stale() {
+        a.pending_move = a.pending_move.saturating_add(d);
+    }
     if a.items.is_empty() {
         return;
     }
-    let n = a.items.len() as isize;
-    a.sel = (a.sel as isize + d).clamp(0, n - 1) as usize;
+    a.sel = a.sel.saturating_add_signed(d).min(a.items.len() - 1);
     ensure_visible();
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
     request_preview();
+}
+
+/// Open `path` (or show it in its folder) from a thread of its own, so a slow program can't
+/// keep the window up and taking keys.
+fn shell_open(path: String, reveal: bool) {
+    // What opens may come to the front, though the window is gone by then.
+    unsafe { AllowSetForegroundWindow(u32::MAX) }; // ASFW_ANY
+    std::thread::spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let p = w(&path);
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            if reveal {
+                let pidl = ILCreateFromPathW(p.as_ptr());
+                if !pidl.is_null() {
+                    SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                    ILFree(pidl);
+                }
+            } else {
+                let verb = w("open");
+                let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+                sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+                sei.fMask = SEE_MASK_NOASYNC; // (this thread ends right after)
+                sei.lpVerb = verb.as_ptr();
+                sei.lpFile = p.as_ptr();
+                sei.nShow = SW_SHOWNORMAL;
+                ShellExecuteExW(&mut sei);
+            }
+            if com {
+                CoUninitialize();
+            }
+        }
+    });
 }
 
 fn open(i: usize, reveal: bool) {
@@ -1895,6 +2660,10 @@ fn open(i: usize, reveal: bool) {
     let Some(it) = a.items.get(i) else { return };
     if it.history {
         apply_history(i);
+        return;
+    }
+    if it.leftover {
+        show_leftovers(&it.path.clone());
         return;
     }
     // The calculator's result is copied, not opened; a Settings page is
@@ -1930,29 +2699,20 @@ fn open(i: usize, reveal: bool) {
         },
         None => (it.path.clone(), reveal),
     };
-    let p = w(&path);
-    unsafe {
-        if reveal {
-            let pidl = ILCreateFromPathW(p.as_ptr());
-            if !pidl.is_null() {
-                SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
-                ILFree(pidl);
-            }
-        } else {
-            let verb = w("open");
-            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
-        }
-    }
     // Ranked higher next time ("boost"), and the search remembered.
     if !it.app && it.program.is_none() {
         let _ = a.jobs.send(Job::Opened(it.path.clone()));
     }
     history::remember(&a.query);
+    shell_open(path, reveal);
     hide();
 }
 
 /// Put `text` on the clipboard as Unicode text.
 fn copy_text(hwnd: HWND, text: &str) -> bool {
+    if test_name().is_some() {
+        return true; // (the clipboard is the person's, not the test's)
+    }
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     unsafe {
         if OpenClipboard(hwnd) == 0 {
@@ -1982,9 +2742,13 @@ fn copy_result(text: &str, hwnd: HWND) {
 
 fn copy_path(i: usize) {
     let a = app();
-    let Some(it) = a.items.get(i).filter(|it| !it.history) else { return };
+    let Some(it) = a.items.get(i).filter(|it| !it.history && !it.leftover) else { return };
     history::remember(&a.query);
     if copy_text(a.hwnd, &it.path) {
+        // A check on the row, for a moment.
+        a.copied = Some((Instant::now(), it.path.clone(), false));
+        unsafe { SetTimer(a.hwnd, TIMER_COPIED, COPIED_MS as u32 + COPIED_STAY_MS, None) };
+        anim_start();
         let status = if it.calc {
             "نُسخ الناتج"
         } else if it.setting.is_some() {
@@ -2000,7 +2764,7 @@ fn copy_path(i: usize) {
 /// Can this result be started elevated? Apps, and executables/scripts (or
 /// shortcuts to them), yes; files and Settings pages, no.
 fn runnable(it: &Item) -> bool {
-    if it.history || it.calc || it.setting.is_some() || it.program.is_some() || it.is_dir {
+    if it.history || it.calc || it.setting.is_some() || it.program.is_some() || it.is_dir || it.leftover {
         return false;
     }
     if it.app {
@@ -2019,7 +2783,10 @@ fn run_as_admin(i: usize) {
     let reveal = it.app;
     let t = w(&target);
     let verb = w("runas");
+    // (the question Windows asks takes the front: stay up until it is answered)
+    let modal = Modal::new();
     let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), t.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    drop(modal);
     if r as isize <= 32 {
         a.status = if reveal { "تعذّر تشغيل التطبيق كمسؤول".into() } else { "تعذّر التشغيل كمسؤول".into() };
         unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
@@ -2064,13 +2831,56 @@ fn delete_word() {
     }
 }
 
-/// Handles keys typed in the search box before the EDIT sees them.
-fn key(vk: u32) -> bool {
+/// Do repeats of a held key count? For moving and for deleting text, yes. Anything else is
+/// done once a press: one Enter opens one file, and one Esc goes back one step.
+fn repeats(vk: u16, ctrl: bool, alt: bool) -> bool {
+    !alt && matches!(vk, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END) || ctrl && vk == VK_BACK
+}
+
+/// Delete on the selected row: what it means depends on the row.
+fn delete_selected() {
+    let a = app();
+    let Some(it) = a.items.get(a.sel) else { return };
+    if it.history {
+        history::forget(&it.name);
+        search();
+    } else if it.leftover {
+        let name = it.path.clone();
+        a.leftovers.retain(|u| u.name != name);
+        search();
+    } else if it.program.is_some() {
+        uninstall(a.sel);
+    } else {
+        delete_item(a.sel);
+    }
+}
+
+/// Handles keys typed in the search box before the EDIT sees them (`repeat`: a held key's repeats).
+fn key(vk: u32, repeat: bool) -> bool {
     let a = app();
     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU as i32) } < 0;
-    match vk as u16 {
+    if a.hide_anim.is_some() {
+        return true; // (going away: nothing on it can be chosen any more)
+    }
+    let vk = vk as u16;
+    if repeat && !repeats(vk, ctrl, alt) {
+        // Not again; but a repeat that edits the text, or that we don't handle, is the box's.
+        return match vk {
+            VK_RETURN | VK_ESCAPE | VK_F5 | VK_APPS => true,
+            VK_BACK => a.query.is_empty(),
+            VK_DELETE => caret_at_end(),
+            VK_LEFT | VK_RIGHT => alt,
+            VK_F10 => shift,
+            k => {
+                ctrl && (matches!(k, 0x31..=0x39 | VK_OEM_COMMA)
+                    || [b'U', b'P', b'M'].contains(&(k as u8))
+                    || k == b'C' as u16 && !selection_in_edit())
+            }
+        };
+    }
+    match vk {
         VK_ESCAPE if a.usage.is_some() => exit_usage(),
         VK_ESCAPE => hide(),
         VK_BACK if a.usage.is_some() && a.query.is_empty() && !ctrl => usage_up(),
@@ -2082,37 +2892,30 @@ fn key(vk: u32) -> bool {
             if a.usage.is_some() {
                 exit_usage()
             } else {
-                usage_of_selection()
+                act(Act::Usage)
             }
         }
-        VK_RETURN if ctrl && shift => {
-            if a.items.get(a.sel).is_some_and(runnable) {
-                run_as_admin(a.sel);
-            } else {
-                open(a.sel, false);
-            }
-        }
-        VK_RETURN => open(a.sel, ctrl),
+        k if ctrl && k == b'M' as u16 && a.usage.is_some() => toggle_map(),
+        VK_RETURN if ctrl && shift => act(Act::RunAs),
+        VK_RETURN => act(Act::Open { reveal: ctrl }),
         VK_DOWN => move_sel(1),
         VK_UP => move_sel(-1),
-        VK_NEXT => move_sel(MAX_ROWS as isize),
-        VK_PRIOR => move_sel(-(MAX_ROWS as isize)),
+        VK_NEXT => move_sel(max_rows() as isize),
+        VK_PRIOR => move_sel(-(max_rows() as isize)),
+        // The caret's, unless there is no text for it to move in.
+        VK_HOME if a.query.is_empty() => move_sel(isize::MIN),
+        VK_END if a.query.is_empty() => move_sel(isize::MAX),
         VK_BACK if ctrl => delete_word(),
-        VK_DELETE if a.query.is_empty() && a.items.get(a.sel).is_some_and(|it| it.history) => {
-            history::forget(&a.items[a.sel].name);
-            search();
-        }
         // Delete on a result: only with nothing after the caret to delete in the box.
-        VK_DELETE if a.items.get(a.sel).is_some_and(|it| it.program.is_some()) && caret_at_end() => uninstall(a.sel),
-        VK_DELETE if a.items.get(a.sel).is_some_and(|it| !it.history && !it.app && !it.calc && it.setting.is_none()) && caret_at_end() => {
-            delete_item(a.sel)
+        VK_DELETE if caret_at_end() && (stale() || a.items.get(a.sel).is_some_and(|it| !it.app && !it.calc && it.setting.is_none())) => {
+            act(Act::Delete)
         }
         k if ctrl && k == b'P' as u16 => toggle_preview(),
         k if ctrl && k == VK_OEM_COMMA => open_settings(),
-        k if ctrl && (0x31..=0x39).contains(&k) => quick_launch((k - 0x30) as usize),
-        VK_APPS => context_menu(a.sel, None),
-        VK_F10 if shift => context_menu(a.sel, None),
-        k if ctrl && k == b'C' as u16 && !selection_in_edit() => copy_path(a.sel),
+        k if ctrl && (0x31..=0x39).contains(&k) => act(Act::Nth((k - 0x30) as usize)),
+        VK_APPS => act(Act::Menu),
+        VK_F10 if shift => act(Act::Menu),
+        k if ctrl && k == b'C' as u16 && !selection_in_edit() => act(Act::Copy),
         _ => return false,
     }
     true
@@ -2194,7 +2997,21 @@ fn draw_text(dc: HDC, s: &str, r: &mut RECT, flags: u32) {
         return;
     }
     let ws: Vec<u16> = s.encode_utf16().chain([0]).collect();
-    unsafe { DrawTextW(dc, ws.as_ptr(), ws.len() as i32 - 1, r, flags | DT_NOPREFIX | DT_SINGLELINE) };
+    let mut flags = flags | DT_NOPREFIX | DT_SINGLELINE;
+    if flags & DT_END_ELLIPSIS != 0 && flags & DT_RTLREADING == 0 && starts_rtl(s) {
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        unsafe { GetTextExtentPoint32W(dc, ws.as_ptr(), ws.len() as i32 - 1, &mut sz) };
+        if sz.cx > r.right - r.left {
+            // An Arabic name cut short ends at the left: its dots go there.
+            flags |= DT_RTLREADING;
+        }
+    }
+    unsafe { DrawTextW(dc, ws.as_ptr(), ws.len() as i32 - 1, r, flags) };
+}
+
+/// Is the first letter of `s` a right-to-left one?
+fn starts_rtl(s: &str) -> bool {
+    s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| is_arabic(c.encode_utf8(&mut [0; 4])))
 }
 
 /// Where the query's plain words show in `name` (UTF-16 ranges, merged).
@@ -2358,10 +3175,14 @@ fn argb(c: u32) -> u32 {
 
 /// A filled rounded rectangle with smooth corners (`radius`: the corners' diameter).
 fn round_fill(dc: HDC, r: &RECT, color: u32, radius: i32) {
+    round_fill_alpha(dc, r, color, radius, 255);
+}
+
+fn round_fill_alpha(dc: HDC, r: &RECT, color: u32, radius: i32, alpha: u8) {
     unsafe {
         let g = smooth(dc);
         let mut b = std::ptr::null_mut();
-        gdip::GdipCreateSolidFill(argb(color), &mut b);
+        gdip::GdipCreateSolidFill(argb(color) & 0x00FF_FFFF | (alpha as u32) << 24, &mut b);
         let p = round_path(r, radius);
         gdip::GdipFillPath(g, b.cast(), p);
         gdip::GdipDeletePath(p);
@@ -2385,6 +3206,27 @@ fn round_stroke(dc: HDC, r: &RECT, color: u32, radius: i32) {
     }
 }
 
+/// The strip under the search box where the line of late results runs.
+fn busy_strip(cw: i32) -> RECT {
+    let bottom = scale(HEAD);
+    RECT { left: scale(8) + scale(R) / 2, top: bottom - scale(6), right: cw - scale(8) - scale(R) / 2, bottom: bottom - scale(4) }
+}
+
+/// Results are late: a short line runs under the search box, from the right as Arabic reads.
+fn paint_busy(dc: HDC, cw: i32, t: &Theme) {
+    let Some(t0) = app().busy else { return };
+    let track = busy_strip(cw);
+    let on = eased(t0, 160);
+    round_fill(dc, &track, mix(t.bg, t.line, on), PILL);
+    let at = (t0.elapsed().as_millis() as u64 % BUSY_PASS_MS) as f32 / BUSY_PASS_MS as f32;
+    let (l, r) = (track.left, track.right);
+    let x = r - ((r - l + (r - l) / 4) as f32 * at) as i32;
+    let part = RECT { left: x.max(l), right: (x + (r - l) / 4).min(r), ..track };
+    if part.right > part.left {
+        round_fill(dc, &part, mix(t.bg, t.accent, on), PILL);
+    }
+}
+
 fn paint() {
     let a = app();
     let t = theme(a.light);
@@ -2393,8 +3235,27 @@ fn paint() {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(a.hwnd, &mut rc) };
     let (cw, ch) = (rc.right, rc.bottom);
+    // Only that line moves: it can run for long (`dupe:`), so the rest isn't drawn for it.
+    let strip = busy_strip(cw);
+    let p = ps.rcPaint;
+    if p.left >= strip.left && p.right <= strip.right && p.top >= strip.top && p.bottom <= strip.bottom {
+        unsafe {
+            let dc = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, cw, strip.bottom);
+            let old = SelectObject(dc, bmp);
+            fill(dc, &strip, t.bg);
+            paint_busy(dc, cw, &t);
+            BitBlt(hdc, strip.left, strip.top, strip.right - strip.left, strip.bottom - strip.top, dc, strip.left, strip.top, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            EndPaint(a.hwnd, &ps);
+        }
+        return;
+    }
     // The results take the left WIDTH; the preview, if any, the rest.
-    let lw = if previewing() { scale(WIDTH) } else { cw };
+    let pane_now = pane();
+    let lw = if pane_now == Pane::None { cw } else { list_w() };
     unsafe {
         let dc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, cw, ch);
@@ -2413,51 +3274,63 @@ fn paint() {
         draw_text(dc, "\u{E721}", &mut boxr, DT_CENTER | DT_VCENTER);
         // The preview button: lit while the preview is on.
         let tr = toggle_rect();
-        if previewing() {
-            round_fill(dc, &tr, t.sel, scale(R));
-        } else if a.hover_btn == Some(Btn::Toggle) {
-            round_fill(dc, &tr, t.hover, scale(R));
-        }
+        let on = side() == Pane::Preview;
+        round_fill(dc, &tr, if on { t.sel } else { mix(t.input, t.hover, lit(Lit::Btn(Btn::Toggle))) }, scale(R));
         let mut tg = tr;
-        SetTextColor(dc, if a.preview_on { t.accent } else { t.sub });
+        SetTextColor(dc, if on { t.accent } else { mix(t.sub, t.text, lit(Lit::Btn(Btn::Toggle))) });
         draw_text(dc, "\u{E8A1}", &mut tg, DT_CENTER | DT_VCENTER);
         // The disk usage button: lit while that view is up.
         let ur = usage_rect();
-        if a.usage.is_some() {
-            round_fill(dc, &ur, t.sel, scale(R));
-        } else if a.hover_btn == Some(Btn::Usage) {
-            round_fill(dc, &ur, t.hover, scale(R));
-        }
+        let glow = lit(Lit::Btn(Btn::Usage));
+        round_fill(dc, &ur, if a.usage.is_some() { t.sel } else { mix(t.input, t.hover, glow) }, scale(R));
         let mut ug = ur;
-        SetTextColor(dc, if a.usage.is_some() { t.accent } else { t.sub });
+        SetTextColor(dc, if a.usage.is_some() { t.accent } else { mix(t.sub, t.text, glow) });
         draw_text(dc, "\u{EB05}", &mut ug, DT_CENTER | DT_VCENTER);
+
+        paint_busy(dc, cw, &t);
 
         // The ready-made searches, while the box is empty.
         if chips_shown() {
             SelectObject(dc, a.fonts.ui);
             for (i, r) in chip_rects().iter().enumerate() {
-                let lit = a.hover_btn == Some(Btn::Chip(i));
-                round_fill(dc, r, if lit { t.sel } else { t.chip }, PILL);
+                let glow = lit(Lit::Btn(Btn::Chip(i)));
+                round_fill(dc, r, mix(t.chip, t.sel, glow), PILL);
                 // The glyph at the start (right), the label after it.
                 let mut gr = RECT { left: r.right - scale(12 + CHIP_GLYPH), top: r.top, right: r.right - scale(10), bottom: r.bottom };
                 SelectObject(dc, a.fonts.glyph_chip);
-                SetTextColor(dc, if lit { t.accent } else { t.sub });
+                SetTextColor(dc, mix(t.sub, t.accent, glow));
                 draw_text(dc, CHIPS[i].2, &mut gr, DT_CENTER | DT_VCENTER);
                 SelectObject(dc, a.fonts.ui);
-                SetTextColor(dc, if lit { t.accent } else { t.text });
+                SetTextColor(dc, mix(t.text, t.accent, glow));
                 let mut tr = RECT { left: r.left + scale(12), top: r.top, right: r.right - scale(12 + CHIP_GLYPH), bottom: r.bottom };
                 draw_text(dc, CHIPS[i].0, &mut tr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
             }
         } else if a.usage.is_some() {
+            // The map's button, at the other end of the strip.
+            let mr = map_btn_rect();
+            if mr.right > 0 {
+                let on = pane_now == Pane::Map;
+                let glow = lit(Lit::Btn(Btn::Map));
+                round_fill(dc, &mr, if on { t.sel } else { mix(t.chip, t.sel, glow) }, PILL);
+                SetTextColor(dc, if on { t.accent } else { mix(t.sub, t.accent, glow) });
+                SelectObject(dc, a.fonts.glyph_chip);
+                let mut gr = RECT { left: mr.right - scale(12 + CHIP_GLYPH), top: mr.top, right: mr.right - scale(10), bottom: mr.bottom };
+                draw_text(dc, "\u{F0E2}", &mut gr, DT_CENTER | DT_VCENTER);
+                SelectObject(dc, a.fonts.ui);
+                if !on {
+                    SetTextColor(dc, mix(t.text, t.accent, glow));
+                }
+                let mut lr = RECT { left: mr.left + scale(12), top: mr.top, right: mr.right - scale(12 + CHIP_GLYPH), bottom: mr.bottom };
+                draw_text(dc, MAP_LABEL, &mut lr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+            }
             // Interactive breadcrumbs for the disk usage view.
             SelectObject(dc, a.fonts.ui);
             let crumbs = crumb_rects();
             let last = crumbs.len().saturating_sub(1);
             for (i, (r, label, _)) in crumbs.iter().enumerate() {
-                let lit = a.hover_btn == Some(Btn::Crumb(i));
-                let active = i == last;
-                round_fill(dc, r, if lit { t.sel } else { t.chip }, PILL);
-                SetTextColor(dc, if lit || active { t.accent } else { t.text });
+                let glow = lit(Lit::Btn(Btn::Crumb(i)));
+                round_fill(dc, r, mix(t.chip, t.sel, glow), PILL);
+                SetTextColor(dc, if i == last { t.accent } else { mix(t.text, t.accent, glow) });
                 let mut tr = *r;
                 let display = if i == 0 { label.clone() } else { ltr(label) };
                 draw_text(dc, &display, &mut tr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
@@ -2488,9 +3361,12 @@ fn paint() {
         let first = top_f.floor() as usize;
         // Mid-scroll the rows sit part of a row up, and the list's edges cut them.
         y -= ((top_f - first as f32) * rh as f32).round() as i32;
-        let shown = a.items.len().min(MAX_ROWS) as i32;
+        // A deleted row fades in its place, and the ones below come up over it.
+        let gap = a.gone_row.as_ref().map_or(0.0, |(t0, ..)| 1.0 - eased(*t0, DELETE_MS));
+        let rows = max_rows();
+        let shown = (((a.items.len() as f32 + gap).min(rows as f32)) * rh as f32) as i32;
         SaveDC(dc);
-        IntersectClipRect(dc, 0, list_top, lw, list_top + shown * rh);
+        IntersectClipRect(dc, 0, list_top, lw, list_top + shown);
         if let Some((t0, side)) = a.list_slide {
             let dx = side as f32 * (1.0 - eased(t0, LIST_MS)) * scale(28) as f32;
             SetViewportOrgEx(dc, dx.round() as i32, 0, std::ptr::null_mut());
@@ -2503,110 +3379,33 @@ fn paint() {
             let bar = RECT { left: row.left, top: row.top + inset, right: row.left + scale(3), bottom: row.bottom - inset };
             round_fill(dc, &bar, t.accent, PILL);
         }
-        let end = (first + MAX_ROWS + 1).min(a.items.len());
-        for i in first..end {
-            let it = &a.items[i];
-            let row = RECT { left: scale(8), top: y, right: lw - scale(8), bottom: y + rh };
-            if i != a.sel && a.hover == Some(i) {
-                round_fill(dc, &row, t.hover, scale(R));
+        if let Some((_, i, it)) = &a.gone_row
+            && *i >= first
+            && *i <= first + rows
+        {
+            let ry = y + (*i - first) as i32 * rh;
+            draw_row(dc, &t, it, ry, lw);
+            let on = if *i == a.sel { t.sel } else { t.bg };
+            veil(dc, &RECT { left: scale(12), top: ry, right: lw - scale(12), bottom: ry + rh }, on, ((1.0 - gap * gap) * 255.0) as u8);
+        }
+        for i in first..(first + rows + 1).min(a.items.len()) {
+            let ry = y + (i - first) as i32 * rh + if a.gone_row.as_ref().is_some_and(|(_, g, _)| i >= *g) { (gap * rh as f32) as i32 } else { 0 };
+            let glow = lit(Lit::Row(i));
+            if i != a.sel && glow > 0.0 {
+                round_fill(dc, &RECT { left: scale(8), top: ry, right: lw - scale(8), bottom: ry + rh }, mix(t.bg, t.hover, glow), scale(R));
             }
-            let left = scale(62);
-            let mut right = lw - scale(20);
-            if it.history {
-                // A past search: a clock, the query, and what Enter does.
-                SelectObject(dc, a.fonts.glyph);
-                SetTextColor(dc, t.sub);
-                let mut gr = RECT { left: scale(22), top: y, right: scale(50), bottom: y + scale(row_h()) };
-                draw_text(dc, "\u{E81C}", &mut gr, DT_CENTER | DT_VCENTER);
-                SelectObject(dc, a.fonts.name);
-                SetTextColor(dc, t.text);
-                let mut r1 = RECT { left, top: y, right, bottom: y + scale(row_h()) };
-                draw_text(dc, &it.name, &mut r1, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-                y += scale(row_h());
-                continue;
-            }
-            if it.calc || it.setting.is_some() {
-                // The calculator and Settings pages have no file icon.
-                SelectObject(dc, a.fonts.glyph);
-                SetTextColor(dc, t.accent);
-                let mut gr = RECT { left: scale(22), top: y, right: scale(50), bottom: y + scale(row_h()) };
-                draw_text(dc, if it.calc { "\u{E8EF}" } else { "\u{E713}" }, &mut gr, DT_CENTER | DT_VCENTER);
-            } else {
-                let idx = icon_index(it);
-                if idx >= 0 && a.images != 0 {
-                    let hi = ImageList_GetIcon(a.images, idx, ILD_NORMAL);
-                    if !hi.is_null() {
-                        let s = scale(28);
-                        DrawIconEx(dc, scale(22), y + (scale(row_h()) - s) / 2, hi, s, s, 0, std::ptr::null_mut(), DI_NORMAL);
-                        DestroyIcon(hi);
-                    }
-                }
-            }
-            // Size and date at the right of the row.
-            if it.size.is_some() || it.mtime != 0 {
-                let col = scale(140);
-                SelectObject(dc, a.fonts.sub);
-                SetTextColor(dc, t.sub);
-                let mut s1 = RECT { left: right - col, top: y + scale(8), right, bottom: y + scale(27) };
-                draw_text(dc, &it.size.map(human_size).unwrap_or_default(), &mut s1, DT_RIGHT);
-                let mut s2 = RECT { left: right - col, top: y + scale(27), right, bottom: y + scale(45) };
-                draw_text(dc, &local_time(it.mtime), &mut s2, DT_RIGHT);
-                right -= col + scale(10);
-            }
-            // A known cache: say it is safe to delete, at the end of the name line.
-            let mut name_right = right;
-            if it.cache {
-                SelectObject(dc, a.fonts.ui);
-                let label = "آمن للحذف";
-                let lw16: Vec<u16> = label.encode_utf16().collect();
-                let mut sz = SIZE { cx: 0, cy: 0 };
-                GetTextExtentPoint32W(dc, lw16.as_ptr(), lw16.len() as i32, &mut sz);
-                let tag = RECT { left: right - sz.cx - scale(16), top: y + scale(8), right, bottom: y + scale(26) };
-                round_fill(dc, &tag, t.safe_bg, PILL);
-                SetTextColor(dc, t.safe);
-                let mut tr = tag;
-                draw_text(dc, label, &mut tr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
-                name_right = tag.left - scale(8);
-            }
-            // Name, then the folder.
-            SelectObject(dc, a.fonts.name);
-            SetTextColor(dc, t.text);
-            let r1 = RECT { left, top: y + scale(6), right: name_right, bottom: y + scale(27) };
-            draw_name(dc, &it.name, r1, &a.query, t.text, t.accent);
-            SelectObject(dc, a.fonts.sub);
-            SetTextColor(dc, t.sub);
-            let mut r2 = RECT { left, top: y + scale(27), right, bottom: y + scale(45) };
-            // The disk usage view: its part of the folder, as a bar.
-            if a.usage.is_some() {
-                let pct = format!("{:.1}%", it.share * 100.0);
-                let span = (right - left - scale(64)).max(scale(20));
-                let track = RECT { left, top: y + scale(32), right: left + span, bottom: y + scale(40) };
-                round_fill(dc, &track, t.line, PILL);
-                let grow = a.bars_anim.map_or(1.0, |t0| eased(t0, BARS_MS));
-                let fillw = ((span as f32) * it.share.clamp(0.0, 1.0) * grow) as i32;
-                if fillw > 0 {
-                    let bar = RECT { left, top: track.top, right: left + fillw.max(scale(4)), bottom: track.bottom };
-                    round_fill(dc, &bar, t.accent, PILL);
-                }
-                let mut pr2 = RECT { left: left + span + scale(8), top: y + scale(27), right, bottom: y + scale(45) };
-                draw_text(dc, &pct, &mut pr2, DT_LEFT);
-            } else {
-                draw_text(dc, &it.dir, &mut r2, DT_LEFT | DT_PATH_ELLIPSIS);
-            }
-            y += rh;
+            draw_row(dc, &t, &a.items[i], ry, lw);
         }
         RestoreDC(dc, -1);
         if let Some((t0, _)) = a.list_slide {
-            veil(dc, &RECT { left: 0, top: list_top, right: lw, bottom: list_top + shown * rh }, t.bg, left_alpha(t0, LIST_MS));
+            veil(dc, &RECT { left: 0, top: list_top, right: lw, bottom: list_top + shown }, t.bg, left_alpha(t0, LIST_MS));
         }
 
-        // A thin scroll mark at the list's edge, when there is more than shows.
-        let n = a.items.len();
-        if n > MAX_ROWS {
-            let track = (MAX_ROWS as i32) * rh;
-            let th = (track * MAX_ROWS as i32 / n as i32).max(scale(24));
-            let ty = list_top + ((track - th) as f32 * top_f / (n - MAX_ROWS) as f32).round() as i32;
-            round_fill(dc, &RECT { left: lw - scale(5), top: ty, right: lw - scale(2), bottom: ty + th }, t.border, PILL);
+        // A thin scroll mark at the list's edge, when there is more than shows; wider under the mouse.
+        if let Some((_, _, top, h)) = bar_geom() {
+            let glow = lit(Lit::Bar);
+            let wd = scale(3) + (glow * scale(4) as f32).round() as i32;
+            round_fill(dc, &RECT { left: lw - scale(2) - wd, top, right: lw - scale(2), bottom: top + h }, mix(t.border, t.sub, glow), PILL);
         }
 
         // Nothing found: say so in the middle, under a large search glyph.
@@ -2625,7 +3424,7 @@ fn paint() {
 
         // Footer: the count at the right; the keys, each in a small cap, at the left.
         let fy = ch - scale(FOOT);
-        let has_foot = !(a.query.trim().is_empty() && a.items.is_empty());
+        let has_foot = has_foot();
         if has_foot {
             // (mid-resize the list can reach under it)
             fill(dc, &RECT { left: 0, top: fy, right: cw, bottom: ch }, t.bg);
@@ -2634,14 +3433,29 @@ fn paint() {
             SetTextColor(dc, t.sub);
             let mut fr = RECT { left: scale(16), top: fy, right: cw - scale(16), bottom: ch };
             draw_text(dc, &a.status, &mut fr, DT_RIGHT | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
+            // Disk usage: only the keys that do something here (a drive can't be deleted, and nothing is above them all).
+            let root = a.usage.as_ref().is_some_and(|(dir, _)| dir == "/");
+            let picked = a.items.get(a.sel);
+            let in_usage: Vec<(&str, &str)> = [
+                (picked.is_some(), "Enter", if picked.is_some_and(|it| it.is_dir) { "فتح المجلد" } else { "فتح" }),
+                (!root, "Backspace", "للأعلى"),
+                (map_fits(), "Ctrl+M", "الخريطة"),
+                (picked.is_some() && !root, "Delete", "حذف"),
+                (true, "Esc", "رجوع للبحث"),
+            ]
+            .into_iter()
+            .filter_map(|(on, key, what)| on.then_some((key, what)))
+            .collect();
             let hints: &[(&str, &str)] = if a.usage.is_some() {
-                &[("Enter", "فتح المجلد"), ("Backspace", "للأعلى"), ("Delete", "حذف"), ("Esc", "رجوع للبحث")]
+                &in_usage
             } else if a.items.get(a.sel).is_some_and(|it| it.calc) {
                 &[("Enter", "نسخ الناتج"), ("Ctrl+1..9", "تشغيل سريع")]
             } else if a.items.get(a.sel).is_some_and(|it| it.setting.is_some()) {
                 &[("Enter", "فتح الإعداد"), ("Ctrl+1..9", "تشغيل سريع")]
             } else if a.items.get(a.sel).is_some_and(|it| it.program.is_some()) {
                 &[("Delete", "إزالة البرنامج"), ("Enter", "مجلد التثبيت")]
+            } else if a.items.get(a.sel).is_some_and(|it| it.leftover) {
+                &[("Enter", "عرض البقايا"), ("Delete", "إخفاء هذا الصف")]
             } else if a.items.get(a.sel).is_some_and(|it| it.history) {
                 &[("Enter", "للبحث"), ("Delete", "للحذف من السجل")]
             } else if a.items.get(a.sel).is_some_and(|it| it.app) {
@@ -2659,19 +3473,26 @@ fn paint() {
 
         // The preview pane (sliding in from its side, while the window widens over it).
         let pane = RECT { left: lw, top: list_top - scale(PAD) / 2 + 1, right: cw, bottom: if has_foot { fy } else { ch } };
-        if previewing() {
+        if pane_now != Pane::None {
             SaveDC(dc);
             IntersectClipRect(dc, pane.left, pane.top, pane.right, pane.bottom);
             if let Some(t0) = a.pane_anim {
                 SetViewportOrgEx(dc, ((1.0 - eased(t0, PANE_MS)) * scale(24) as f32).round() as i32, 0, std::ptr::null_mut());
             }
         }
-        if previewing() {
+        if pane_now == Pane::Map {
+            fill(dc, &RECT { left: lw, top: pane.top, right: lw + 1, bottom: pane.bottom }, t.line);
+            paint_map(dc, &t);
+        }
+        if pane_now == Pane::Preview && !has_preview(&a.items[a.sel]) {
+            fill(dc, &RECT { left: lw, top: pane.top, right: lw + 1, bottom: pane.bottom }, t.line);
+            paint_note(dc, &t, &a.items[a.sel], &RECT { left: lw, right: lw + side_w(), ..pane });
+        } else if pane_now == Pane::Preview {
             let it = &a.items[a.sel];
             let bottom = if has_foot { fy } else { ch };
             fill(dc, &RECT { left: lw, top: list_top - scale(PAD) / 2 + 1, right: lw + 1, bottom }, t.line);
             // (laid out at its full width, so the widening window uncovers it rather than squeezing it)
-            let (px, pr) = (lw + scale(16), lw + scale(PREVIEW_W) - scale(16));
+            let (px, pr) = (lw + scale(16), lw + side_w() - scale(16));
             let info_h = scale(84);
             let area = RECT { left: px, top: list_top + scale(4), right: pr, bottom: bottom - info_h - scale(8) };
             let shown = a.preview.as_ref().filter(|p| p.path == it.path);
@@ -2721,15 +3542,16 @@ fn paint() {
         }
 
         // The preview's close button, over its corner.
-        if previewing() {
+        if pane_now == Pane::Preview {
             let cr = close_rect();
-            round_fill(dc, &cr, if a.hover_btn == Some(Btn::Close) { t.hover } else { t.input }, PILL);
+            let glow = lit(Lit::Btn(Btn::Close));
+            round_fill(dc, &cr, mix(t.input, t.hover, glow), PILL);
             SelectObject(dc, a.fonts.glyph_small);
-            SetTextColor(dc, if a.hover_btn == Some(Btn::Close) { t.text } else { t.sub });
+            SetTextColor(dc, mix(t.sub, t.text, glow));
             let mut c = cr;
             draw_text(dc, "\u{E711}", &mut c, DT_CENTER | DT_VCENTER);
         }
-        if previewing() {
+        if pane_now != Pane::None {
             RestoreDC(dc, -1);
             if let Some(t0) = a.pane_anim {
                 veil(dc, &pane, t.bg, left_alpha(t0, PANE_MS));
@@ -2741,6 +3563,491 @@ fn paint() {
         DeleteObject(bmp);
         DeleteDC(dc);
         EndPaint(a.hwnd, &ps);
+    }
+}
+
+/// One result, its top at `y`, in a list `lw` wide.
+fn draw_row(dc: HDC, t: &Theme, it: &Item, y: i32, lw: i32) {
+    let a = app();
+    let rh = scale(row_h());
+    let left = scale(62);
+    let mut right = lw - scale(20);
+    let mut icon = RECT { left: scale(22), top: y, right: scale(50), bottom: y + rh };
+    // Just copied: a check comes over its icon.
+    let mark = a.copied.as_ref().filter(|(_, p, _)| *p == it.path && !it.history).map_or(0.0, |&(t0, _, leaving)| {
+        let e = eased(t0, COPIED_MS);
+        if leaving { 1.0 - e } else { e }
+    });
+    unsafe {
+        let glyph = if it.history {
+            "\u{E81C}"
+        } else if it.leftover {
+            "\u{E74D}"
+        } else if it.calc {
+            "\u{E8EF}"
+        } else if it.setting.is_some() {
+            "\u{E713}"
+        } else {
+            ""
+        };
+        if !glyph.is_empty() {
+            // Not files: a glyph in place of an icon.
+            SelectObject(dc, a.fonts.glyph);
+            SetTextColor(dc, if it.history { t.sub } else { t.accent });
+            draw_text(dc, glyph, &mut icon, DT_CENTER | DT_VCENTER);
+        } else {
+            let idx = icon_index(it);
+            if idx >= 0 && a.images != 0 {
+                let hi = ImageList_GetIcon(a.images, idx, ILD_NORMAL);
+                if !hi.is_null() {
+                    let s = scale(28);
+                    DrawIconEx(dc, scale(22), y + (rh - s) / 2, hi, s, s, 0, std::ptr::null_mut(), DI_NORMAL);
+                    DestroyIcon(hi);
+                }
+            }
+        }
+        if mark > 0.0 {
+            // It grows a little as it comes.
+            let half = (scale(14) as f32 * (0.7 + 0.3 * mark)).round() as i32;
+            let (cx, cy) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
+            let disc = RECT { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half };
+            round_fill_alpha(dc, &disc, t.accent, PILL, (mark * 255.0) as u8);
+            if mark > 0.4 {
+                SelectObject(dc, a.fonts.glyph_chip);
+                SetTextColor(dc, on_accent(a.light));
+                draw_text(dc, "\u{E73E}", &mut icon, DT_CENTER | DT_VCENTER);
+            }
+        }
+        if row_h() == HIST_ROW {
+            // One line: a past search, or what a removed program left.
+            if it.leftover {
+                SelectObject(dc, a.fonts.ui);
+                SetTextColor(dc, t.sub);
+                let mut dr = RECT { left: right - text_w(dc, a.fonts.ui, &it.dir), top: y, right, bottom: y + rh };
+                draw_text(dc, &it.dir, &mut dr, DT_RIGHT | DT_VCENTER | DT_RTLREADING);
+                right = dr.left - scale(12);
+            }
+            SelectObject(dc, a.fonts.name);
+            SetTextColor(dc, t.text);
+            let mut r1 = RECT { left, top: y, right, bottom: y + rh };
+            draw_text(dc, &it.name, &mut r1, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+            return;
+        }
+        // Size and date at the right of the row.
+        if it.size.is_some() || it.mtime != 0 {
+            let col = scale(140);
+            SelectObject(dc, a.fonts.sub);
+            SetTextColor(dc, t.sub);
+            let mut s1 = RECT { left: right - col, top: y + scale(8), right, bottom: y + scale(27) };
+            draw_text(dc, &it.size.map(human_size).unwrap_or_default(), &mut s1, DT_RIGHT);
+            let mut s2 = RECT { left: right - col, top: y + scale(27), right, bottom: y + scale(45) };
+            draw_text(dc, &local_time(it.mtime), &mut s2, DT_RIGHT);
+            right -= col + scale(10);
+        }
+        // A known cache: say it is safe to delete, at the end of the name line.
+        let mut name_right = right;
+        if it.cache {
+            let label = "آمن للحذف";
+            let tag = RECT { left: right - text_w(dc, a.fonts.ui, label) - scale(16), top: y + scale(8), right, bottom: y + scale(26) };
+            round_fill(dc, &tag, t.safe_bg, PILL);
+            SelectObject(dc, a.fonts.ui);
+            SetTextColor(dc, t.safe);
+            let mut tr = tag;
+            draw_text(dc, label, &mut tr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
+            name_right = tag.left - scale(8);
+        }
+        // Name, then the folder.
+        SelectObject(dc, a.fonts.name);
+        SetTextColor(dc, t.text);
+        let r1 = RECT { left, top: y + scale(6), right: name_right, bottom: y + scale(27) };
+        draw_name(dc, &it.name, r1, &a.query, t.text, t.accent);
+        SelectObject(dc, a.fonts.sub);
+        SetTextColor(dc, t.sub);
+        let mut r2 = RECT { left, top: y + scale(27), right, bottom: y + scale(45) };
+        // The disk usage view: its part of the folder, as a bar.
+        if a.usage.is_some() {
+            let pct = format!("{:.1}%", it.share * 100.0);
+            let span = (right - left - scale(64)).max(scale(20));
+            let track = RECT { left, top: y + scale(32), right: left + span, bottom: y + scale(40) };
+            round_fill(dc, &track, t.line, PILL);
+            let grow = a.bars_anim.map_or(1.0, |t0| eased(t0, BARS_MS));
+            let part = it.share_from + (it.share - it.share_from) * grow;
+            let fillw = (span as f32 * part.clamp(0.0, 1.0)) as i32;
+            if fillw > 0 {
+                let bar = RECT { left, top: track.top, right: left + fillw.max(scale(4)), bottom: track.bottom };
+                round_fill(dc, &bar, t.accent, PILL);
+            }
+            let mut pr2 = RECT { left: left + span + scale(8), top: y + scale(27), right, bottom: y + scale(45) };
+            draw_text(dc, &pct, &mut pr2, DT_LEFT);
+        } else {
+            draw_text(dc, &it.dir, &mut r2, DT_LEFT | DT_PATH_ELLIPSIS);
+        }
+    }
+}
+
+/// Text on the accent color.
+fn on_accent(light: bool) -> u32 {
+    if light { rgb(0xFFFFFF) } else { rgb(0x111214) }
+}
+
+/// Beside a row that has no file: what it is, and what Enter does with it.
+fn paint_note(dc: HDC, t: &Theme, it: &Item, area: &RECT) {
+    let a = app();
+    let (glyph, lines) = if it.calc {
+        ("\u{E8EF}", vec![ltr(a.query.trim()), "Enter ينسخ الناتج".to_string()])
+    } else if it.setting.is_some() {
+        ("\u{E713}", vec!["صفحة في إعدادات Windows".to_string(), "Enter يفتحها".to_string()])
+    } else if it.leftover {
+        ("\u{E74D}", vec![it.dir.clone(), "Enter يعرضها لتختار ما تحذفه".to_string()])
+    } else {
+        ("\u{E81C}", vec!["بحث سابق".to_string(), "Enter يعيده".to_string()])
+    };
+    let (left, right) = (area.left + scale(20), area.right - scale(20));
+    let mut y = area.top + (area.bottom - area.top - scale(132)) / 2;
+    unsafe {
+        SelectObject(dc, a.fonts.glyph_large);
+        SetTextColor(dc, t.accent);
+        let mut gr = RECT { left, top: y, right, bottom: y + scale(48) };
+        draw_text(dc, glyph, &mut gr, DT_CENTER | DT_VCENTER);
+        y += scale(58);
+        SelectObject(dc, a.fonts.name);
+        SetTextColor(dc, t.text);
+        let mut nr = RECT { left, top: y, right, bottom: y + scale(24) };
+        draw_text(dc, &it.name, &mut nr, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+        y += scale(28);
+        SelectObject(dc, a.fonts.ui);
+        SetTextColor(dc, t.sub);
+        for l in &lines {
+            let mut lr = RECT { left, top: y, right, bottom: y + scale(22) };
+            draw_text(dc, l, &mut lr, DT_CENTER | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
+            y += scale(23);
+        }
+    }
+}
+
+const MAP_LABEL: &str = "الخريطة";
+/// The map's line of text under it: what is under the mouse, or selected.
+const MAP_CAPTION: i32 = 26;
+/// The smallest rectangle worth its own place (96 DPI), and the most of them; the rest go together.
+const TILE_MIN: (i32, i32) = (46, 30);
+const TILES_MAX: usize = 60;
+
+/// One rectangle of the map, in pixels from its corner.
+#[derive(Clone, Debug)]
+struct Tile {
+    r: [f32; 4],
+    /// The result it stands for (the first of them, for `rest` small ones together).
+    item: usize,
+    rest: usize,
+    name: String,
+    size: u64,
+    dir: bool,
+    cache: bool,
+}
+
+/// Which results get a rectangle of their own, largest first, when one of at least `min` (a part
+/// of the whole) is worth showing; the others share the last one. (their indexes, the others' size)
+fn map_split(sizes: &[u64], total: u64, min: f64) -> (Vec<usize>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..sizes.len()).filter(|&i| sizes[i] > 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    let own = order.iter().take(TILES_MAX).take_while(|&&i| sizes[i] as f64 >= min * total as f64).count().max(1).min(order.len());
+    // (one left over is itself, however small)
+    let own = if order.len() - own == 1 { order.len() } else { own };
+    let rest = order.split_off(own);
+    (order, rest)
+}
+
+/// Where the map is, beside the results (laid out at its full size while the window still grows).
+fn map_area() -> RECT {
+    let a = app();
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(a.hwnd, &mut rc) };
+    let bottom = if a.win_t0.is_some() { a.win_to.bottom - a.win_to.top } else { rc.bottom };
+    let left = list_w();
+    RECT {
+        left: left + scale(12),
+        top: head() + scale(PAD) / 2 + scale(2),
+        right: left + side_w() - scale(12),
+        bottom: bottom - scale(FOOT) - scale(MAP_CAPTION) - scale(4),
+    }
+}
+
+/// The folder's contents as rectangles, from the sizes already listed.
+fn map_tiles() -> Vec<Tile> {
+    let a = app();
+    let area = map_area();
+    let (w, h) = ((area.right - area.left).max(1) as f64, (area.bottom - area.top).max(1) as f64);
+    let sizes: Vec<u64> = a.items.iter().map(|it| it.size.unwrap_or(0)).collect();
+    let listed: u64 = sizes.iter().sum();
+    let total = a.usage.as_ref().map_or(listed, |(_, t)| *t).max(listed);
+    let min = (scale(TILE_MIN.0) * scale(TILE_MIN.1)) as f64 / (w * h);
+    let (mut own, mut rest) = map_split(&sizes, total, min);
+    let (small, rects) = loop {
+        // (what a very large folder has past the listed rows is with the small ones)
+        let small = rest.iter().map(|&i| sizes[i]).sum::<u64>() + (total - listed);
+        let mut weights: Vec<f64> = own.iter().map(|&i| sizes[i] as f64).collect();
+        if small > 0 {
+            weights.push(small as f64);
+        }
+        let rects = qasd::treemap::squarify(&weights, [0.0, 0.0, w, h]);
+        // A strip too thin to read or click goes with the small ones too, if there are any.
+        let thin = rects.iter().any(|r| r[2].min(r[3]) < scale(16) as f64);
+        match own.pop_if(|_| thin && small > 0 && rects.len() > 2) {
+            Some(i) => rest.insert(0, i),
+            None => break (small, rects),
+        }
+    };
+    let mut out = Vec::with_capacity(rects.len());
+    for (n, r) in rects.into_iter().enumerate() {
+        let r = r.map(|v| v as f32);
+        out.push(match own.get(n) {
+            Some(&i) => {
+                let it = &a.items[i];
+                Tile { r, item: i, rest: 0, name: it.name.clone(), size: sizes[i], dir: it.is_dir, cache: it.cache }
+            }
+            None => Tile {
+                r,
+                item: rest.first().copied().unwrap_or(0),
+                rest: rest.len().max(1),
+                name: "أخرى".into(),
+                size: small,
+                dir: false,
+                cache: false,
+            },
+        });
+    }
+    out
+}
+
+/// The map's rectangle at a client point.
+fn map_at(x: i32, y: i32) -> Option<Tile> {
+    let area = map_area();
+    if pane() != Pane::Map || !inside(&area, x, y) {
+        return None;
+    }
+    let (x, y) = ((x - area.left) as f32, (y - area.top) as f32);
+    map_tiles().into_iter().find(|t| x >= t.r[0] && x < t.r[0] + t.r[2] && y >= t.r[1] && y < t.r[1] + t.r[3])
+}
+
+/// The map going from one folder's contents to another's.
+struct MapAnim {
+    t0: Instant,
+    step: MapStep,
+    /// The rectangles it leaves.
+    old: Vec<Tile>,
+}
+
+#[derive(Debug, PartialEq)]
+enum MapStep {
+    /// Into the folder of this name: its rectangle grows over the map.
+    In(String),
+    /// Out of it: the map shrinks into its rectangle in the folder above.
+    Out(String),
+    /// The same folder: each rectangle moves to its new place.
+    Shift,
+    /// Elsewhere: the new one fades in.
+    Fade,
+}
+
+/// How the map goes from folder `cur` to `dir` (index form).
+fn map_step(cur: &str, dir: &str) -> MapStep {
+    // The part of `inner` right under `outer`: the rectangle that holds it there.
+    let under = |inner: &str, outer: &str| inner[if outer == "/" { 1 } else { outer.len() + 1 }..].split('/').next().unwrap_or("").to_string();
+    match usage_side(cur, dir) {
+        2 => MapStep::Shift,
+        -1 => MapStep::In(under(dir, cur)),
+        1 => MapStep::Out(under(cur, dir)),
+        _ => MapStep::Fade,
+    }
+}
+
+impl MapAnim {
+    fn new(cur: &str, dir: &str, old: Vec<Tile>) -> MapAnim {
+        MapAnim { t0: Instant::now(), step: map_step(cur, dir), old }
+    }
+}
+
+/// `r` as seen when `view` fills `full`.
+fn zoomed(r: [f32; 4], view: [f32; 4], full: [f32; 4]) -> [f32; 4] {
+    let (kx, ky) = (full[2] / view[2].max(1.0), full[3] / view[3].max(1.0));
+    [(r[0] - view[0]) * kx, (r[1] - view[1]) * ky, r[2] * kx, r[3] * ky]
+}
+
+/// `p` moved toward `q` by `e`.
+fn between(p: [f32; 4], q: [f32; 4], e: f32) -> [f32; 4] {
+    std::array::from_fn(|i| p[i] + (q[i] - p[i]) * e)
+}
+
+/// A rectangle's color: folders deeper than files, a safe-to-delete cache in its tag's green.
+/// (Never the color alone: folders have a glyph, caches their tag's words, and all have names.)
+fn tile_color(t: &Theme, x: &Tile) -> u32 {
+    if x.rest > 0 {
+        t.chip
+    } else if x.cache {
+        mix(t.safe_bg, t.safe, 0.12)
+    } else {
+        mix(t.bg, t.accent, if x.dir { 0.30 } else { 0.13 })
+    }
+}
+
+/// Draw one rectangle where `r` puts it, `fill`ed, its words at `words` (0..1) of their strength.
+fn draw_tile(dc: HDC, t: &Theme, x: &Tile, r: [f32; 4], fill: u32, words: f32) {
+    let a = app();
+    let edge = |v: f32| v.round() as i32;
+    let r = RECT { left: edge(r[0]) + 1, top: edge(r[1]) + 1, right: edge(r[0] + r[2]) - 1, bottom: edge(r[1] + r[3]) - 1 };
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w < 1 || h < 1 {
+        return;
+    }
+    round_fill(dc, &r, fill, scale(8).min(w).min(h));
+    if words <= 0.0 || w < scale(34) || h < scale(22) {
+        return;
+    }
+    let (left, right) = (r.left + scale(7), r.right - scale(6));
+    let ink = mix(fill, if x.cache { t.safe } else { t.text }, words);
+    unsafe {
+        SetTextColor(dc, ink);
+        let mut top = r.top + scale(4);
+        let mut nl = left;
+        if x.dir {
+            SelectObject(dc, a.fonts.glyph_chip);
+            let mut gr = RECT { left, top, right: left + scale(16), bottom: top + scale(18) };
+            draw_text(dc, "\u{E8B7}", &mut gr, DT_LEFT | DT_VCENTER);
+            nl += scale(20);
+        }
+        SelectObject(dc, a.fonts.ui);
+        // The first letters of a name say little: the folder's sign or the size alone says more.
+        let named = right - nl >= scale(44) || text_w(dc, a.fonts.ui, &x.name) <= right - nl;
+        if !named && !x.dir {
+            top -= scale(18);
+        }
+        if named {
+            let mut nr = RECT { left: nl, top, right, bottom: top + scale(18) };
+            draw_text(dc, &x.name, &mut nr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        SelectObject(dc, a.fonts.sub);
+        let size = human_size(x.size);
+        for line in [size.as_str(), if x.cache { "آمن للحذف" } else { "" }] {
+            top += scale(18);
+            if line.is_empty() || top + scale(18) > r.bottom || text_w(dc, a.fonts.sub, line) > right - left {
+                break;
+            }
+            let mut sr = RECT { left, top, right, bottom: top + scale(16) };
+            draw_text(dc, line, &mut sr, DT_LEFT | DT_VCENTER);
+        }
+    }
+}
+
+/// The disk usage map: the folder's contents as rectangles as large as they are.
+fn paint_map(dc: HDC, t: &Theme) {
+    let a = app();
+    let area = map_area();
+    let full = [0.0, 0.0, (area.right - area.left) as f32, (area.bottom - area.top) as f32];
+    let tiles = map_tiles();
+    let on = |x: &Tile| {
+        if x.rest > 0 {
+            a.items.get(a.sel).is_some_and(|it| !tiles.iter().any(|y| y.rest == 0 && a.items[y.item].path == it.path))
+        } else {
+            x.item == a.sel
+        }
+    };
+    let color = |x: &Tile| {
+        let c = tile_color(t, x);
+        if x.rest > 0 { c } else { mix(c, t.accent, 0.12 * lit(Lit::Row(x.item))) }
+    };
+    unsafe {
+        SaveDC(dc);
+        IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+        // (on top of the pane's own slide)
+        OffsetViewportOrgEx(dc, area.left, area.top, std::ptr::null_mut());
+        // Where the selected rectangle is outlined, once the map stands still.
+        let mut still = true;
+        if let Some(an) = &a.map_anim {
+            let e = eased(an.t0, MAP_MS);
+            still = false;
+            // The rectangle being entered or left, and the maps outside and inside it.
+            let door = match &an.step {
+                MapStep::In(n) => an.old.iter().find(|x| x.dir && x.name.trim_end_matches('\\') == n).map(|d| (d.clone(), &an.old, &tiles, e)),
+                MapStep::Out(n) => tiles.iter().find(|x| x.dir && x.name.trim_end_matches('\\') == n).map(|d| (d.clone(), &tiles, &an.old, 1.0 - e)),
+                _ => None,
+            };
+            match (door, &an.step) {
+                (Some((d, outer, inner, k)), _) => {
+                    let view = between(full, d.r, k);
+                    for x in outer {
+                        draw_tile(dc, t, x, zoomed(x.r, view, full), tile_color(t, x), 1.0 - k * 2.0);
+                    }
+                    let hole = zoomed(d.r, view, full);
+                    let under = tile_color(t, &d);
+                    let edge =
+                        RECT { left: hole[0] as i32, top: hole[1] as i32, right: (hole[0] + hole[2]) as i32, bottom: (hole[1] + hole[3]) as i32 };
+                    fill(dc, &edge, mix(under, t.bg, k));
+                    for x in inner {
+                        let r = [
+                            hole[0] + x.r[0] * hole[2] / full[2],
+                            hole[1] + x.r[1] * hole[3] / full[3],
+                            x.r[2] * hole[2] / full[2],
+                            x.r[3] * hole[3] / full[3],
+                        ];
+                        draw_tile(dc, t, x, r, mix(under, tile_color(t, x), k), k * 2.0 - 1.0);
+                    }
+                }
+                (None, MapStep::Shift) => {
+                    let same = |x: &Tile, list: &[Tile]| list.iter().find(|y| y.name == x.name && y.rest.min(1) == x.rest.min(1)).map(|y| y.r);
+                    for x in an.old.iter().filter(|x| same(x, &tiles).is_none()) {
+                        draw_tile(dc, t, x, x.r, mix(tile_color(t, x), t.bg, e), 1.0 - e * 2.0);
+                    }
+                    for x in &tiles {
+                        match same(x, &an.old) {
+                            // (rectangles pass over each other: no words while they do)
+                            Some(from) => draw_tile(dc, t, x, between(from, x.r, e), color(x), if from == x.r { 1.0 } else { e * 4.0 - 3.0 }),
+                            None => draw_tile(dc, t, x, x.r, mix(t.bg, color(x), e), e),
+                        }
+                    }
+                }
+                _ => {
+                    for x in &tiles {
+                        draw_tile(dc, t, x, x.r, mix(t.bg, color(x), e), e);
+                    }
+                }
+            }
+        } else {
+            for x in &tiles {
+                draw_tile(dc, t, x, x.r, color(x), 1.0);
+            }
+        }
+        let picked = tiles.iter().find(|x| on(x));
+        if let Some(x) = picked.filter(|_| still) {
+            let r = RECT {
+                left: x.r[0].round() as i32 + 1,
+                top: x.r[1].round() as i32 + 1,
+                right: (x.r[0] + x.r[2]).round() as i32 - 1,
+                bottom: (x.r[1] + x.r[3]).round() as i32 - 1,
+            };
+            for i in 0..scale(2).max(2) {
+                let ring = RECT { left: r.left + i, top: r.top + i, right: r.right - i, bottom: r.bottom - i };
+                if ring.right > ring.left + 1 && ring.bottom > ring.top + 1 {
+                    round_stroke(dc, &ring, t.accent, (scale(8) - 2 * i).max(2));
+                }
+            }
+        }
+        RestoreDC(dc, -1);
+        // Under it, the one under the mouse (or the selected one) in full: small rectangles have
+        // no room for their name.
+        if let Some(x) = a.hover.and_then(|i| tiles.iter().find(|x| x.rest == 0 && x.item == i)).or(picked) {
+            let total = a.usage.as_ref().map_or(0, |(_, n)| *n).max(1);
+            let part = format!("{}  ·  {:.1}%", human_size(x.size), x.size as f64 / total as f64 * 100.0);
+            SelectObject(dc, a.fonts.ui);
+            let pw = text_w(dc, a.fonts.ui, &part);
+            let (top, bottom) = (area.bottom + scale(4), area.bottom + scale(MAP_CAPTION));
+            SetTextColor(dc, t.sub);
+            let mut pr = RECT { left: area.right - pw, top, right: area.right, bottom };
+            draw_text(dc, &part, &mut pr, DT_RIGHT | DT_VCENTER);
+            SetTextColor(dc, t.text);
+            let name = if x.rest > 0 { format!("أخرى: {}", items_ar(x.rest)) } else { x.name.clone() };
+            let mut nr = RECT { left: area.left, top, right: area.right - pw - scale(12), bottom };
+            draw_text(dc, &name, &mut nr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        }
     }
 }
 
@@ -2765,18 +4072,58 @@ fn draw_bitmap(dc: HDC, b: HBITMAP, area: &RECT, alpha: u8) {
     }
 }
 
-/// The result row under a client point.
+/// The result row under a client point, as it is drawn now (mid-scroll too).
 fn row_at(x: i32, y: i32) -> Option<usize> {
     let a = app();
-    if previewing() && x >= scale(WIDTH) {
+    let (top, rh) = (head() + scale(PAD) / 2, scale(row_h()));
+    if x >= list_right() || y < top || y >= top + max_rows() as i32 * rh {
         return None;
     }
-    let top = head() + scale(PAD) / 2;
-    if y < top {
-        return None;
+    let i = (a.top_glide.now(SCROLL_MS) + (y - top) as f32 / rh as f32) as usize;
+    (i < a.items.len()).then_some(i)
+}
+
+/// The result at a client point: its row, or its rectangle on the map.
+fn item_at(x: i32, y: i32) -> Option<usize> {
+    row_at(x, y).or_else(|| map_at(x, y).filter(|t| t.rest == 0).map(|t| t.item))
+}
+
+fn select(i: usize) {
+    let a = app();
+    a.sel = i;
+    if stale() {
+        a.picked = a.items.get(i).map(|it| it.path.clone());
+        a.pending_move = 0;
     }
-    let i = a.top + ((y - top) / scale(row_h())) as usize;
-    (i < a.items.len() && i < a.top + MAX_ROWS).then_some(i)
+    ensure_visible();
+    unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    request_preview();
+}
+
+/// Is this pointer message from a finger?
+fn is_touch(wp: WPARAM) -> bool {
+    let mut kind = 0;
+    unsafe { GetPointerType((wp & 0xFFFF) as u32, &mut kind) != 0 && kind == PT_TOUCH }
+}
+
+/// A finger came and went on a result without scrolling.
+fn tap(t: &Touch) {
+    let a = app();
+    let Some(i) = row_at(t.x, t.y) else { return };
+    let path = a.items[i].path.clone();
+    let again = a.last_tap.take().is_some_and(|(at, p)| p == path && at.elapsed() < Duration::from_millis(500));
+    if a.items[i].history {
+        apply_history(i);
+    } else if t.since.elapsed() > Duration::from_millis(500) {
+        let mut p = POINT { x: t.x, y: t.y };
+        unsafe { ClientToScreen(a.hwnd, &mut p) };
+        context_menu(i, Some(p));
+    } else if again {
+        open(i, false);
+    } else {
+        a.last_tap = Some((Instant::now(), path));
+        select(i);
+    }
 }
 
 /// The tray's one-colour Q for the taskbar's own theme (white on a dark
@@ -2817,6 +4164,9 @@ fn tray_update_tip() {
 }
 
 fn tray(add: bool) {
+    if test_name().is_some() {
+        return;
+    }
     let a = app();
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -2871,7 +4221,7 @@ fn set_startup(on: bool) {
 }
 
 fn register_hotkey(hwnd: HWND, mods: u32, vk: u32) -> bool {
-    unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk) != 0 }
+    test_name().is_some() || unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk) != 0 }
 }
 
 fn tray_menu() {
@@ -3045,14 +4395,15 @@ mod shell_menu {
 /// Drag result `i` to another program (a mail, an editor, a folder).
 fn start_drag(i: usize) {
     let a = app();
-    let Some(path) = a.items.get(i).filter(|it| !it.history && it.program.is_none() && !it.calc && it.setting.is_none()).map(|it| it.path.clone())
+    let Some(path) =
+        a.items.get(i).filter(|it| !it.history && it.program.is_none() && !it.calc && it.setting.is_none() && !it.leftover).map(|it| it.path.clone())
     else {
         return;
     };
     // The target gets focus while dropping: don't hide meanwhile.
-    a.menu_up = true;
+    let modal = Modal::new();
     let took = shell_menu::drag(&path, a.hwnd);
-    a.menu_up = false;
+    drop(modal);
     if took {
         history::remember(&a.query);
         hide();
@@ -3079,11 +4430,8 @@ struct Deleted {
 /// rest its details. Takes MB_OK or MB_YESNO (with MB_DEFBUTTON2), and
 /// MB_ICONWARNING or MB_ICONINFORMATION; answers like MessageBoxW.
 fn ask(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    let a = app();
-    a.menu_up = true;
-    let r = dialog::run(text, flags);
-    a.menu_up = false;
-    r
+    let _modal = Modal::new();
+    dialog::run(text, flags)
 }
 
 mod dialog {
@@ -3148,10 +4496,57 @@ mod dialog {
         let mut r = RECT { left: 0, top: 0, right: w, bottom: 0 };
         unsafe {
             let old = SelectObject(dc, app().fonts.ui);
-            DrawTextW(dc, ws.as_ptr(), ws.len() as i32, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_RTLREADING | DT_RIGHT | DT_NOPREFIX);
+            DrawTextW(dc, ws.as_ptr(), ws.len() as i32, &mut r, DT_CALCRECT | DT_RTLREADING | DT_RIGHT | DT_NOPREFIX);
             SelectObject(dc, old);
         }
         r.bottom
+    }
+
+    /// `text` in lines that each `fit`, cut after a folder's `\` or a space where there is one.
+    pub(super) fn pieces(text: &str, fit: impl Fn(&str) -> bool) -> Vec<String> {
+        let (mut out, mut cur) = (Vec::new(), String::new());
+        for c in text.chars() {
+            let before = cur.len();
+            cur.push(c);
+            if before > 0 && !fit(&cur) {
+                let cut = cur[..before].rfind(['\\', ' ']).map_or(before, |i| i + 1);
+                let rest = cur.split_off(cut);
+                out.push(std::mem::replace(&mut cur, rest));
+            }
+        }
+        out.push(cur);
+        out
+    }
+
+    /// The lines of a path too long to read whole: its start and its end.
+    pub(super) fn shorten(mut lines: Vec<String>) -> Vec<String> {
+        if lines.len() > 6 {
+            let end = lines.split_off(lines.len() - 2);
+            lines.truncate(3);
+            lines.push("…".into());
+            lines.extend(end);
+        }
+        lines
+    }
+
+    /// The details in lines no wider than `w`, a long path on lines of its own: Windows would cut the path,
+    /// and breaks Arabic lines in the middle of a word.
+    fn wrap(dc: HDC, body: &str, w: i32) -> String {
+        let font = app().fonts.ui;
+        let mut out: Vec<String> = Vec::new();
+        for line in body.lines() {
+            let path = line.split_once('\u{202A}').and_then(|(before, p)| Some((before, p.strip_suffix('\u{202C}')?)));
+            match path {
+                Some((before, p)) if text_w(dc, font, line) > w => {
+                    if !before.trim().is_empty() {
+                        out.push(before.trim_end().to_string());
+                    }
+                    out.extend(shorten(pieces(p, |s| text_w(dc, font, s) <= w)).iter().map(|s| ltr(s)));
+                }
+                _ => out.extend(pieces(line, |s| text_w(dc, font, s.trim_end()) <= w).iter().map(|s| s.trim_end().to_string())),
+            }
+        }
+        out.join("\n")
     }
 
     pub fn run(text: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -3166,7 +4561,7 @@ mod dialog {
         let yes_no = flags & MB_YESNO != 0;
         let warn = flags & MB_ICONWARNING != 0;
         let focus = if yes_no && flags & MB_DEFBUTTON2 != 0 { 1 } else { 0 };
-        STATE.with(|s| *s.borrow_mut() = Some(State { title, body: body.clone(), yes_no, warn, focus, hover: None, answer: None }));
+        STATE.with(|s| *s.borrow_mut() = Some(State { title, body: String::new(), yes_no, warn, focus, hover: None, answer: None }));
         let class = w(CLASS);
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
@@ -3187,13 +4582,16 @@ mod dialog {
             RegisterClassExW(&wc); // (fails harmlessly once registered)
             // Height from the details, wrapped at the dialog's width.
             let dc = GetDC(a.hwnd);
-            let bh = body_h(dc, &body, scale(W) - 2 * scale(PAD));
+            let inner = scale(W) - 2 * scale(PAD);
+            let body = wrap(dc, &body, inner);
+            let bh = body_h(dc, &body, inner);
+            with(|s| s.body = body);
             ReleaseDC(a.hwnd, dc);
             let h = scale(PAD) + scale(34) + bh + if bh > 0 { scale(16) } else { 0 } + scale(BTN_H) + scale(PAD);
             let wd = scale(W);
             let mut or: RECT = std::mem::zeroed();
             GetWindowRect(a.hwnd, &mut or);
-            let (x, y) = ((or.left + or.right) / 2 - wd / 2, or.top + scale(70));
+            let (x, y) = ((or.left + or.right) / 2 - wd / 2, (or.top + scale(70)).min(a.work.bottom - scale(EDGE) - h).max(a.work.top));
             let title = w("قصد");
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -3229,9 +4627,13 @@ mod dialog {
                 DispatchMessageW(&msg);
             }
             EnableWindow(a.hwnd, 1);
+            // (closed because another program came to the front: leave it there)
+            let left = behind();
             DestroyWindow(hwnd);
-            SetForegroundWindow(a.hwnd);
-            SetFocus(a.edit);
+            if !left {
+                SetForegroundWindow(a.hwnd);
+                SetFocus(a.edit);
+            }
         }
         let r = with(|s| s.answer).flatten().unwrap_or(if yes_no { IDNO } else { IDOK });
         STATE.with(|s| *s.borrow_mut() = None);
@@ -3280,7 +4682,7 @@ mod dialog {
                 SetTextColor(dc, t.sub);
                 let mut br = body_rect(hwnd);
                 let ws: Vec<u16> = body.encode_utf16().collect();
-                DrawTextW(dc, ws.as_ptr(), ws.len() as i32, &mut br, DT_WORDBREAK | DT_RTLREADING | DT_RIGHT | DT_NOPREFIX);
+                DrawTextW(dc, ws.as_ptr(), ws.len() as i32, &mut br, DT_RTLREADING | DT_RIGHT | DT_NOPREFIX);
             }
             // Buttons: the first one (yes/OK) filled; the focused one ringed.
             let labels: &[&str] = if yes_no { &["نعم", "لا"] } else { &["حسنًا"] };
@@ -3359,16 +4761,26 @@ mod dialog {
                 answer(if yes_no { 1 } else { 0 });
                 0
             }
+            // Clicking another program answers no: a question can't stay on top of other work.
+            WM_ACTIVATE if (wp & 0xFFFF) as u32 == WA_INACTIVE => {
+                unsafe { SetTimer(hwnd, 1, 120, None) };
+                0
+            }
+            WM_TIMER => {
+                unsafe { KillTimer(hwnd, 1) };
+                if behind() {
+                    answer(if yes_no { 1 } else { 0 });
+                }
+                0
+            }
             _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         }
     }
 }
 
 fn open_settings() {
-    let a = app();
-    a.menu_up = true;
+    let _modal = Modal::new();
     settings_win::run();
-    a.menu_up = false;
 }
 
 mod settings_win {
@@ -3379,12 +4791,14 @@ mod settings_win {
     const W: i32 = 500;
     const PAD: i32 = 22;
     const ROW_H: i32 = 30;
+    /// The excluded folders' box keeps room for this many; the window opens showing up to SKIP_OPEN.
     const SKIP_VIS: usize = 4;
+    const SKIP_OPEN: usize = 8;
     const BTN_H: i32 = 34;
     const BTN_W: i32 = 96;
 
-    #[derive(Clone, Copy, PartialEq)]
-    enum Hit {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(super) enum Hit {
         Hotkey,
         HotkeyReset,
         Removable,
@@ -3403,7 +4817,17 @@ mod settings_win {
         orig_removable: bool,
         skip: Vec<String>,
         orig_skip: Vec<String>,
-        skip_top: usize,
+        /// The window's size.
+        w: i32,
+        h: i32,
+        /// How far the page is scrolled, in pixels. All of it scrolls as one, over the buttons.
+        scroll: f32,
+        bar_drag: Option<i32>,
+        /// A finger: its id, where it came down (client), the scroll then, and whether it moved.
+        touch: Option<(u32, POINT, f32, bool)>,
+        /// The control the keyboard is on, ringed once Tab is used.
+        focus: Option<Hit>,
+        ring: bool,
         hotkey_mods: u32,
         hotkey_vk: u32,
         hotkey_label: String,
@@ -3439,18 +4863,80 @@ mod settings_win {
         n.div_ceil(cols) as i32
     }
 
+    /// The height of what scrolls, with room for `rows` excluded folders.
+    fn page_h(n_drives: usize, rows: usize) -> i32 {
+        skip_top(n_drives) + rows.max(SKIP_VIS) as i32 * scale(ROW_H) + scale(8) + scale(14)
+    }
+
+    /// The buttons' strip at the bottom.
+    fn foot_h() -> i32 {
+        scale(14) + scale(BTN_H) + scale(PAD)
+    }
+
+    /// Where the excluded folders' box starts on the page.
+    fn skip_top(n_drives: usize) -> i32 {
+        let mut y = scale(PAD) + scale(34) + scale(12);
+        y += scale(24) + scale(34) + scale(16);
+        y += scale(24) + scale(ROW_H) + scale(6);
+        y + drive_rows(n_drives).max(1) * scale(ROW_H) + scale(14) + scale(30)
+    }
+
+    fn max_scroll(s: &State) -> f32 {
+        (page_h(s.drives.len(), s.skip.len()) - (s.h - foot_h())).max(0) as f32
+    }
+
+    fn scroll_to(s: &mut State, to: f32) {
+        s.scroll = to.clamp(0.0, max_scroll(s));
+        unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+    }
+
+    /// Scroll just enough to show `hit` whole.
+    fn reveal(s: &mut State, hit: Hit) {
+        if matches!(hit, Hit::Save | Hit::Cancel) {
+            return;
+        }
+        if let Some((_, r)) = layout_rects(s).into_iter().find(|(h, _)| *h == hit) {
+            let (top, bottom) = (scale(30), s.h - foot_h() - scale(8));
+            let by = if r.top < top {
+                r.top - top
+            } else if r.bottom > bottom {
+                r.bottom - bottom
+            } else {
+                0
+            };
+            scroll_to(s, s.scroll + by as f32);
+        }
+    }
+
+    /// The scroll mark: its top and height, when the page is longer than the window.
+    fn bar(s: &State) -> Option<(i32, i32)> {
+        let (max, view) = (max_scroll(s), s.h - foot_h());
+        if max <= 0.0 {
+            return None;
+        }
+        let h = (view as f32 * view as f32 / (view as f32 + max)) as i32;
+        Some((((view - h) as f32 * s.scroll / max) as i32, h))
+    }
+
+    fn drag_bar(s: &mut State, y: i32, grip: i32) {
+        if let Some((_, h)) = bar(s) {
+            let max = max_scroll(s);
+            scroll_to(s, (y - grip) as f32 / (s.h - foot_h() - h).max(1) as f32 * max);
+        }
+    }
+
+    /// Everything that can be clicked, in Tab's order, where it is now. The buttons stay at the bottom.
     fn layout_rects(s: &State) -> Vec<(Hit, RECT)> {
         let mut out = Vec::new();
-        let wd = scale(W);
         let left = scale(PAD);
-        let right = wd - scale(PAD);
-        let mut y = scale(PAD) + scale(34) + scale(12);
+        let right = s.w - scale(PAD);
+        let mut y = scale(PAD) + scale(34) + scale(12) - s.scroll as i32;
 
         // Section 1: Hotkey
         y += scale(24); // section label
         let reset_w = scale(84);
-        out.push((Hit::HotkeyReset, RECT { left, top: y, right: left + reset_w, bottom: y + scale(34) }));
         out.push((Hit::Hotkey, RECT { left: left + reset_w + scale(10), top: y, right, bottom: y + scale(34) }));
+        out.push((Hit::HotkeyReset, RECT { left, top: y, right: left + reset_w, bottom: y + scale(34) }));
         y += scale(34) + scale(16);
 
         // Section 2: Drives + Removable
@@ -3469,21 +4955,18 @@ mod settings_win {
         y += drive_rows(s.drives.len()).max(1) * scale(ROW_H) + scale(14);
 
         // Section 3: Excluded folders
-        let add_w = scale(116);
-        out.push((Hit::AddSkip, RECT { left, top: y - scale(2), right: left + add_w, bottom: y + scale(26) }));
-        y += scale(30);
-        let box_h = SKIP_VIS as i32 * scale(ROW_H) + scale(8);
-        let end = (s.skip_top + SKIP_VIS).min(s.skip.len());
-        for (row_idx, i) in (s.skip_top..end).enumerate() {
-            let ry = y + scale(4) + row_idx as i32 * scale(ROW_H);
+        out.push((Hit::AddSkip, RECT { left, top: y - scale(2), right: left + scale(116), bottom: y + scale(26) }));
+        let boxr = skip_box_rect(s);
+        for i in 0..s.skip.len() {
+            let ry = boxr.top + scale(4) + i as i32 * scale(ROW_H);
             out.push((
                 Hit::SkipRemove(i),
                 RECT { left: left + scale(8), top: ry + scale(3), right: left + scale(32), bottom: ry + scale(ROW_H) - scale(3) },
             ));
         }
-        y += box_h + scale(18);
 
         // Footer buttons (RTL: Save on right, Cancel to its left)
+        let y = s.h - scale(PAD) - scale(BTN_H);
         out.push((Hit::Save, RECT { left: right - scale(BTN_W), top: y, right, bottom: y + scale(BTN_H) }));
         out.push((
             Hit::Cancel,
@@ -3492,25 +4975,28 @@ mod settings_win {
         out
     }
 
-    fn skip_box_rect(s: &State) -> RECT {
-        let left = scale(PAD);
-        let right = scale(W) - scale(PAD);
-        let mut y = scale(PAD) + scale(34) + scale(12);
-        y += scale(24) + scale(34) + scale(16);
-        y += scale(24) + scale(ROW_H) + scale(6);
-        y += drive_rows(s.drives.len()).max(1) * scale(ROW_H) + scale(14);
-        y += scale(30);
-        let box_h = SKIP_VIS as i32 * scale(ROW_H) + scale(8);
-        RECT { left, top: y, right, bottom: y + box_h }
+    /// The control at a client point: nothing under the buttons' strip can be reached through it.
+    fn hit_at(s: &State, x: i32, y: i32) -> Option<Hit> {
+        let foot = y >= s.h - foot_h();
+        layout_rects(s).into_iter().find(|(h, r)| inside(r, x, y) && matches!(h, Hit::Save | Hit::Cancel) == foot).map(|(h, _)| h)
     }
 
-    fn total_height(n_drives: usize) -> i32 {
-        let mut y = scale(PAD) + scale(34) + scale(12);
-        y += scale(24) + scale(34) + scale(16);
-        y += scale(24) + scale(ROW_H) + scale(6);
-        y += drive_rows(n_drives).max(1) * scale(ROW_H) + scale(14);
-        y += scale(30) + SKIP_VIS as i32 * scale(ROW_H) + scale(8) + scale(18);
-        y + scale(BTN_H) + scale(PAD)
+    fn skip_box_rect(s: &State) -> RECT {
+        let top = skip_top(s.drives.len()) - s.scroll as i32;
+        RECT { left: scale(PAD), top, right: s.w - scale(PAD), bottom: top + s.skip.len().max(SKIP_VIS) as i32 * scale(ROW_H) + scale(8) }
+    }
+
+    /// The control after (or before) `from` for Tab, round and round.
+    pub(super) fn next_focus(order: &[Hit], from: Option<Hit>, back: bool) -> Option<Hit> {
+        let n = order.len();
+        let at = from.and_then(|f| order.iter().position(|h| *h == f));
+        let to = match (at, back) {
+            (Some(i), false) => i + 1,
+            (Some(i), true) => i + n - 1,
+            (None, false) => 0,
+            (None, true) => n.max(1) - 1,
+        };
+        order.get(to % n.max(1)).copied()
     }
 
     fn pick_folder(owner: HWND) -> Option<String> {
@@ -3556,7 +5042,13 @@ mod settings_win {
                 orig_removable: cfg.removable,
                 skip: cfg.skip.clone(),
                 orig_skip: cfg.skip.clone(),
-                skip_top: 0,
+                w: 0,
+                h: 0,
+                scroll: 0.0,
+                bar_drag: None,
+                touch: None,
+                focus: None,
+                ring: false,
                 hotkey_mods: mods,
                 hotkey_vk: vk,
                 hotkey_label: label,
@@ -3586,15 +5078,14 @@ mod settings_win {
                 hIconSm: std::ptr::null_mut(),
             };
             RegisterClassExW(&wc);
-            let wd = scale(W);
-            let h = total_height(n_drives);
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = size_of::<MONITORINFO>() as u32;
-            GetMonitorInfoW(mon, &mut mi);
-            let wr = mi.rcWork;
+            let wr = work_area(mon);
+            // No larger than the screen: what doesn't fit is scrolled to.
+            let wd = scale(W).min(wr.right - wr.left - scale(16));
+            let h = (page_h(n_drives, cfg.skip.len().min(SKIP_OPEN)) + foot_h()).min(wr.bottom - wr.top - scale(16));
+            with(|s| (s.w, s.h) = (wd, h));
             let (x, y) = (wr.left + (wr.right - wr.left - wd) / 2, wr.top + (wr.bottom - wr.top - h) / 2);
             let title = w("إعدادات قصد");
             let parent_visible = IsWindowVisible(a.hwnd) != 0;
@@ -3684,7 +5175,16 @@ mod settings_win {
                 return;
             }
         }
-        let cfg = qasd::config::Config { preview: a.preview_on, drives, removable, skip, hotkey: label.clone(), window_pos: a.window_pos };
+        let cfg = qasd::config::Config {
+            preview: a.preview_on,
+            drives,
+            removable,
+            skip,
+            hotkey: label.clone(),
+            window_pos: a.window_pos,
+            window_w: a.window_w,
+            map: a.map_on,
+        };
         if let Err(e) = cfg.save() {
             with(|s| {
                 s.error = Some(format!("تعذّر حفظ الإعدادات: {e}"));
@@ -3741,14 +5241,16 @@ mod settings_win {
     fn paint(hwnd: HWND) {
         let a = app();
         let t = theme(a.light);
-        let Some((rects, skip_box, drives, removable, skip, skip_top, hotkey_label, capturing, hover, error, dirty)) = with(|s| {
+        let Some((rects, skip_box, drives, removable, skip, scroll, bar, focus, hotkey_label, capturing, hover, error, dirty)) = with(|s| {
             (
                 layout_rects(s),
                 skip_box_rect(s),
                 s.drives.clone(),
                 s.removable,
                 s.skip.clone(),
-                s.skip_top,
+                s.scroll as i32,
+                bar(s),
+                s.focus.filter(|_| s.ring),
                 s.hotkey_label.clone(),
                 s.capturing,
                 s.hover,
@@ -3772,18 +5274,24 @@ mod settings_win {
             let left = scale(PAD);
             let right = rc.right - scale(PAD);
 
+            // The page, cut at the buttons' strip.
+            let page = rc.bottom - foot_h();
+            SaveDC(dc);
+            IntersectClipRect(dc, 0, 0, rc.right, page);
+
             // Title
+            let y0 = scale(PAD) - scroll;
             SelectObject(dc, a.fonts.glyph);
             SetTextColor(dc, t.accent);
-            let mut gr = RECT { left: right - scale(26), top: scale(PAD), right, bottom: scale(PAD) + scale(26) };
+            let mut gr = RECT { left: right - scale(26), top: y0, right, bottom: y0 + scale(26) };
             draw_text(dc, "\u{E713}", &mut gr, DT_CENTER | DT_VCENTER);
             SelectObject(dc, a.fonts.name);
             SetTextColor(dc, t.text);
-            let mut tr = RECT { left, top: scale(PAD), right: right - scale(34), bottom: scale(PAD) + scale(26) };
+            let mut tr = RECT { left, top: y0, right: right - scale(34), bottom: y0 + scale(26) };
             draw_text(dc, "إعدادات قصد", &mut tr, DT_RIGHT | DT_VCENTER | DT_RTLREADING);
 
             // Section 1 label: Hotkey
-            let mut y = scale(PAD) + scale(34) + scale(12);
+            let mut y = y0 + scale(34) + scale(12);
             SelectObject(dc, a.fonts.ui);
             SetTextColor(dc, t.sub);
             let mut hl = RECT { left, top: y, right, bottom: y + scale(20) };
@@ -3808,19 +5316,25 @@ mod settings_win {
                 let mut er = skip_box;
                 draw_text(dc, "لا توجد مجلدات مستثناة", &mut er, DT_CENTER | DT_VCENTER | DT_RTLREADING);
             } else {
-                let end = (skip_top + SKIP_VIS).min(skip.len());
-                for (row_idx, i) in (skip_top..end).enumerate() {
-                    let ry = skip_box.top + scale(4) + row_idx as i32 * scale(ROW_H);
+                for (i, folder) in skip.iter().enumerate() {
+                    let ry = skip_box.top + scale(4) + i as i32 * scale(ROW_H);
                     SelectObject(dc, a.fonts.sub);
                     SetTextColor(dc, t.text);
                     let mut pr = RECT { left: skip_box.left + scale(38), top: ry, right: skip_box.right - scale(12), bottom: ry + scale(ROW_H) };
-                    draw_text(dc, &skip[i], &mut pr, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS);
+                    draw_text(dc, folder, &mut pr, DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS);
                 }
             }
 
             // Interactive elements
             for (hit, r) in &rects {
                 let hovered = hover == Some(*hit);
+                if *hit == Hit::Save {
+                    // The buttons (the last two) stand over the page.
+                    RestoreDC(dc, -1);
+                    if bar.is_some() {
+                        fill(dc, &RECT { left: 0, top: page, right: rc.right, bottom: page + 1 }, t.line);
+                    }
+                }
                 match *hit {
                     Hit::Hotkey => {
                         round_fill(dc, r, t.input, scale(R));
@@ -3853,7 +5367,7 @@ mod settings_win {
                     Hit::Drive(i) => {
                         let (d, on) = &drives[i];
                         let label = if d.label.is_empty() { format!("{}:\\", d.letter) } else { format!("{}:\\ ({})", d.letter, d.label) };
-                        draw_checkbox(dc, r, *on, &label, hovered, &t);
+                        draw_checkbox(dc, r, *on, &ltr(&label), hovered, &t);
                     }
                     Hit::AddSkip => {
                         round_fill(dc, r, if hovered { t.hover } else { t.chip }, scale(R));
@@ -3886,6 +5400,25 @@ mod settings_win {
                         draw_text(dc, "إلغاء", &mut cr, DT_CENTER | DT_VCENTER | DT_RTLREADING);
                     }
                 }
+                if focus == Some(*hit) {
+                    let ring = RECT { left: r.left - scale(3), top: r.top - scale(3), right: r.right + scale(3), bottom: r.bottom + scale(3) };
+                    for i in 0..scale(2).max(2) {
+                        round_stroke(
+                            dc,
+                            &RECT { left: ring.left + i, top: ring.top + i, right: ring.right - i, bottom: ring.bottom - i },
+                            t.accent,
+                            scale(R) + scale(6) - 2 * i,
+                        );
+                    }
+                }
+            }
+            if let Some((top, h)) = bar {
+                round_fill(
+                    dc,
+                    &RECT { left: rc.right - scale(7), top: top + scale(3), right: rc.right - scale(3), bottom: top + h - scale(3) },
+                    t.sub,
+                    PILL,
+                );
             }
 
             // Footer status/error message (left of Cancel button)
@@ -3912,6 +5445,71 @@ mod settings_win {
         }
     }
 
+    /// A click on `hit`, or its key.
+    fn activate(hwnd: HWND, hit: Hit) {
+        match hit {
+            Hit::Hotkey => {
+                let a = app();
+                let need_unreg = with(|s| !s.hotkey_unregistered).unwrap_or(false);
+                if need_unreg {
+                    unsafe { UnregisterHotKey(a.hwnd, HOTKEY_ID) };
+                }
+                with(|s| {
+                    s.hotkey_unregistered = true;
+                    s.capturing = true;
+                    s.error = None;
+                });
+            }
+            Hit::HotkeyReset => {
+                with(|s| {
+                    s.hotkey_mods = qasd::config::MOD_ALT;
+                    s.hotkey_vk = b'Q' as u32;
+                    s.hotkey_label = "Alt+Q".into();
+                    s.capturing = false;
+                    s.error = None;
+                });
+            }
+            Hit::Removable => {
+                with(|s| {
+                    s.removable = !s.removable;
+                    s.error = None;
+                });
+            }
+            Hit::Drive(i) => {
+                with(|s| {
+                    if let Some((_, on)) = s.drives.get_mut(i) {
+                        *on = !*on;
+                    }
+                    s.error = None;
+                });
+            }
+            Hit::SkipRemove(i) => {
+                with(|s| {
+                    if i < s.skip.len() {
+                        s.skip.remove(i);
+                        scroll_to(s, s.scroll);
+                    }
+                });
+            }
+            Hit::AddSkip => {
+                if let Some(folder) = pick_folder(hwnd) {
+                    with(|s| {
+                        if !s.skip.iter().any(|p| p.eq_ignore_ascii_case(&folder)) {
+                            s.skip.push(folder);
+                            let last = Hit::SkipRemove(s.skip.len() - 1);
+                            reveal(s, last);
+                        }
+                    });
+                }
+            }
+            Hit::Save => save_and_close(),
+            Hit::Cancel => {
+                with(|s| s.done = true);
+            }
+        }
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    }
+
     unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let at = |lp: LPARAM| ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
         match msg {
@@ -3923,7 +5521,11 @@ mod settings_win {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wp as u32;
                 let capturing = with(|s| s.capturing).unwrap_or(false);
+                let repeat = lp & (1 << 30) != 0;
                 if capturing {
+                    if repeat {
+                        return 0; // (still the key that started it)
+                    }
                     if vk == VK_ESCAPE as u32 {
                         with(|s| s.capturing = false);
                         unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
@@ -3968,11 +5570,51 @@ mod settings_win {
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                     return 0;
                 }
+                if msg == WM_SYSKEYDOWN {
+                    return unsafe { DefWindowProcW(hwnd, msg, wp, lp) }; // (Alt+F4)
+                }
+                let page = with(|s| (s.h - foot_h() - scale(ROW_H)) as f32).unwrap_or(0.0);
+                let by = |d: f32| {
+                    with(|s| scroll_to(s, s.scroll + d));
+                };
                 match vk as u16 {
+                    VK_TAB => {
+                        let back = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                        with(|s| {
+                            let order: Vec<Hit> = layout_rects(s).into_iter().map(|(h, _)| h).collect();
+                            s.focus = next_focus(&order, s.focus, back);
+                            s.ring = true;
+                            if let Some(h) = s.focus {
+                                reveal(s, h);
+                            }
+                            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                        });
+                    }
+                    VK_UP => by(-scale(ROW_H) as f32),
+                    VK_DOWN => by(scale(ROW_H) as f32),
+                    VK_PRIOR => by(-page),
+                    VK_NEXT => by(page),
+                    VK_HOME => by(-1e6),
+                    VK_END => by(1e6),
+                    _ if repeat => {}
                     VK_ESCAPE => {
                         with(|s| s.done = true);
                     }
-                    VK_RETURN => save_and_close(),
+                    // The ringed control; with none, Enter saves.
+                    VK_RETURN | VK_SPACE => match with(|s| s.focus.filter(|_| s.ring)).flatten() {
+                        Some(hit) => {
+                            activate(hwnd, hit);
+                            with(|s| {
+                                // (a removed folder: on to the next one, or to the button that adds them)
+                                if let Hit::SkipRemove(i) = hit {
+                                    s.focus = Some(if s.skip.is_empty() { Hit::AddSkip } else { Hit::SkipRemove(i.min(s.skip.len() - 1)) });
+                                    reveal(s, s.focus.unwrap());
+                                }
+                            });
+                        }
+                        None if vk as u16 == VK_RETURN => save_and_close(),
+                        None => {}
+                    },
                     _ => {}
                 }
                 0
@@ -3980,98 +5622,91 @@ mod settings_win {
             WM_SYSCHAR | WM_CHAR => 0,
             WM_MOUSEMOVE => {
                 let (x, y) = at(lp);
-                let h = with(|s| layout_rects(s).into_iter().find(|(_, r)| inside(r, x, y)).map(|(hit, _)| hit)).flatten();
-                if with(|s| std::mem::replace(&mut s.hover, h) != h).unwrap_or(false) {
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-                }
+                with(|s| {
+                    if let Some(grip) = s.bar_drag {
+                        drag_bar(s, y, grip);
+                        return;
+                    }
+                    let h = hit_at(s, x, y);
+                    if std::mem::replace(&mut s.hover, h) != h {
+                        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    }
+                });
                 0
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
-                let changed = with(|s| {
-                    if s.skip.len() <= SKIP_VIS {
-                        return false;
+                let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+                unsafe { ScreenToClient(hwnd, &mut p) };
+                with(|s| {
+                    scroll_to(s, s.scroll + wheel_rows(delta) * scale(ROW_H) as f32);
+                    s.hover = hit_at(s, p.x, p.y);
+                });
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = at(lp);
+                with(|s| {
+                    if x >= s.w - scale(12)
+                        && y < s.h - foot_h()
+                        && let Some((top, h)) = bar(s)
+                    {
+                        let grip = if (top..top + h).contains(&y) { y - top } else { h / 2 };
+                        s.bar_drag = Some(grip);
+                        unsafe { SetCapture(hwnd) };
+                        drag_bar(s, y, grip);
                     }
-                    let max_top = s.skip.len() - SKIP_VIS;
-                    let next = (s.skip_top as i32 - delta.signum()).clamp(0, max_top as i32) as usize;
-                    let c = next != s.skip_top;
-                    s.skip_top = next;
-                    c
+                });
+                0
+            }
+            WM_CAPTURECHANGED => {
+                with(|s| s.bar_drag = None);
+                0
+            }
+            // A finger scrolls the page; a tap is a click.
+            WM_POINTERDOWN if is_touch(wp) => {
+                let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+                unsafe { ScreenToClient(hwnd, &mut p) };
+                with(|s| s.touch = Some(((wp & 0xFFFF) as u32, p, s.scroll, false)));
+                0
+            }
+            WM_POINTERUPDATE | WM_POINTERUP if with(|s| s.touch.is_some_and(|t| t.0 == (wp & 0xFFFF) as u32)).unwrap_or(false) => {
+                let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+                unsafe { ScreenToClient(hwnd, &mut p) };
+                let tapped = with(|s| {
+                    let (_, from, scroll, moved) = s.touch.as_mut()?;
+                    *moved |= (p.y - from.y).abs().max((p.x - from.x).abs()) > scale(8);
+                    let (to, moved) = (*scroll + (from.y - p.y) as f32, *moved);
+                    if moved {
+                        scroll_to(s, to);
+                    }
+                    if msg == WM_POINTERUP {
+                        s.touch = None;
+                        return (!moved).then(|| hit_at(s, p.x, p.y)).flatten();
+                    }
+                    None
                 })
-                .unwrap_or(false);
-                if changed {
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                .flatten();
+                if let Some(hit) = tapped {
+                    activate(hwnd, hit);
                 }
                 0
             }
             WM_LBUTTONUP => {
+                if with(|s| s.bar_drag.take().is_some()).unwrap_or(false) {
+                    unsafe { ReleaseCapture() };
+                    return 0;
+                }
                 let (x, y) = at(lp);
-                let hit = with(|s| layout_rects(s).into_iter().find(|(_, r)| inside(r, x, y)).map(|(hit, _)| hit)).flatten();
-                if let Some(hit) = hit {
-                    match hit {
-                        Hit::Hotkey => {
-                            let a = app();
-                            let need_unreg = with(|s| !s.hotkey_unregistered).unwrap_or(false);
-                            if need_unreg {
-                                unsafe { UnregisterHotKey(a.hwnd, HOTKEY_ID) };
-                            }
-                            with(|s| {
-                                s.hotkey_unregistered = true;
-                                s.capturing = true;
-                                s.error = None;
-                            });
-                        }
-                        Hit::HotkeyReset => {
-                            with(|s| {
-                                s.hotkey_mods = qasd::config::MOD_ALT;
-                                s.hotkey_vk = b'Q' as u32;
-                                s.hotkey_label = "Alt+Q".into();
-                                s.capturing = false;
-                                s.error = None;
-                            });
-                        }
-                        Hit::Removable => {
-                            with(|s| {
-                                s.removable = !s.removable;
-                                s.error = None;
-                            });
-                        }
-                        Hit::Drive(i) => {
-                            with(|s| {
-                                if let Some((_, on)) = s.drives.get_mut(i) {
-                                    *on = !*on;
-                                }
-                                s.error = None;
-                            });
-                        }
-                        Hit::SkipRemove(i) => {
-                            with(|s| {
-                                if i < s.skip.len() {
-                                    s.skip.remove(i);
-                                    let max_top = s.skip.len().saturating_sub(SKIP_VIS);
-                                    s.skip_top = s.skip_top.min(max_top);
-                                }
-                            });
-                        }
-                        Hit::AddSkip => {
-                            if let Some(folder) = pick_folder(hwnd) {
-                                with(|s| {
-                                    if !s.skip.iter().any(|p| p.eq_ignore_ascii_case(&folder)) {
-                                        s.skip.push(folder);
-                                        s.skip_top = s.skip.len().saturating_sub(SKIP_VIS);
-                                    }
-                                });
-                            }
-                        }
-                        Hit::Save => save_and_close(),
-                        Hit::Cancel => {
-                            with(|s| s.done = true);
-                        }
+                match with(|s| hit_at(s, x, y)).flatten() {
+                    Some(hit) => {
+                        with(|s| (s.focus, s.ring) = (Some(hit), false));
+                        activate(hwnd, hit);
                     }
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-                } else {
-                    with(|s| s.capturing = false);
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    None => {
+                        with(|s| s.capturing = false);
+                        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    }
                 }
                 0
             }
@@ -4090,8 +5725,7 @@ fn files_ar(n: u64) -> String {
         0 => "لا ملفات".into(),
         1 => "ملف واحد".into(),
         2 => "ملفان".into(),
-        3..=10 => format!("{n} ملفات"),
-        _ => format!("{n} ملفاً"),
+        _ => counted(n, "ملفات", "ملفاً", "ملف"),
     }
 }
 
@@ -4100,7 +5734,7 @@ fn files_ar(n: u64) -> String {
 fn delete_item(i: usize) {
     use qasd::clean::Way;
     let a = app();
-    let Some(it) = a.items.get(i).filter(|it| !it.history && !it.app && !it.calc && it.setting.is_none()) else { return };
+    let Some(it) = a.items.get(i).filter(|it| !it.history && !it.app && !it.calc && it.setting.is_none() && !it.leftover) else { return };
     let (path, name, size) = (it.path.clone(), it.name.clone(), it.size);
     let way = match qasd::clean::check(&path) {
         Ok(way) => way,
@@ -4145,12 +5779,10 @@ fn delete_item(i: usize) {
     });
 }
 
-/// What an uninstaller did, for the window.
+/// A program that was removed, for the window.
 struct Uninstalled {
     name: String,
-    /// It is gone from the installed programs.
-    gone: bool,
-    /// The folders it may have left (only when gone), with their sizes.
+    /// The folders it may have left, with their sizes.
     leftovers: Vec<(String, u64)>,
 }
 
@@ -4180,9 +5812,9 @@ fn uninstall(i: usize) {
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     let a = app();
     let Some(p) = a.items.get(i).and_then(|it| it.program.clone()) else { return };
-    let publisher = if p.publisher.is_empty() { String::new() } else { format!("\nالناشر: {}", p.publisher) };
+    let publisher = if p.publisher.is_empty() { String::new() } else { format!("الناشر: {}\n", p.publisher) };
     let text = format!(
-        "إزالة «{}»؟{publisher}\n\nسيعمل مزيل البرنامج الرسمي، كما في إعدادات Windows. بعد انتهائه يعرض قصد ما قد يبقى منه لتختار ما تحذفه.",
+        "إزالة «{}»؟\n\n{publisher}سيعمل مزيل البرنامج الرسمي، كما في إعدادات Windows. بعد انتهائه يعرض قصد ما قد يبقى منه لتختار ما تحذفه.",
         p.name
     );
     if ask(&text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
@@ -4198,9 +5830,9 @@ fn uninstall(i: usize) {
     sei.lpFile = file.as_ptr();
     sei.lpParameters = args.as_ptr();
     sei.nShow = SW_SHOWNORMAL;
-    a.menu_up = true;
+    let modal = Modal::new();
     let ok = unsafe { ShellExecuteExW(&mut sei) } != 0;
-    a.menu_up = false;
+    drop(modal);
     if !ok {
         a.status = format!("لم يعمل مزيل «{}» (أُلغي أو لم يُعثر عليه)", p.name);
         unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
@@ -4215,49 +5847,88 @@ fn uninstall(i: usize) {
                 CloseHandle(process as HANDLE);
             }
         }
-        // Some uninstallers hand over to a copy of themselves and exit:
-        // wait (up to 5 minutes) for the program to leave the list.
-        let start = Instant::now();
-        let mut gone = !qasd::programs::installed(&p.key);
-        while !gone && start.elapsed() < Duration::from_secs(300) {
-            std::thread::sleep(Duration::from_secs(2));
-            gone = !qasd::programs::installed(&p.key);
+        // Some uninstallers hand over to a copy of themselves and exit, so it may leave the
+        // list later. One that was cancelled never does: then there is nothing to say.
+        if !wait_gone(|| qasd::programs::installed(&p.key), std::thread::sleep) {
+            return;
         }
-        let leftovers = if gone {
-            qasd::programs::leftovers(&p).into_iter().map(|f| (dir_size(Path::new(&f)), f)).map(|(n, f)| (f, n)).collect()
-        } else {
-            Vec::new()
-        };
-        let u = Box::into_raw(Box::new(Uninstalled { name: p.name.clone(), gone, leftovers }));
+        let leftovers = qasd::programs::leftovers(&p).into_iter().map(|f| (dir_size(Path::new(&f)), f)).map(|(n, f)| (f, n)).collect();
+        let u = Box::into_raw(Box::new(Uninstalled { name: p.name.clone(), leftovers }));
         if unsafe { PostMessageW(hw as HWND, WM_UNINSTALLED, 0, u as isize) } == 0 {
             drop(unsafe { Box::from_raw(u) });
         }
     });
 }
 
-/// Back after an uninstaller: the leftovers as rows (Delete sends one
-/// to the Recycle Bin, after asking), or why there are none.
-fn on_uninstalled(u: Box<Uninstalled>) {
-    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    let a = app();
-    // Another program is in front now, and Windows won't let a background
-    // one take its place: share its input state for the moment we show.
-    unsafe {
-        let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()));
-        let joined = them != 0 && them != me && AttachThreadInput(me, them, 1) != 0;
-        show();
-        if joined {
-            AttachThreadInput(me, them, 0);
+/// Wait for a program to leave the installed ones (`installed`): often at first, then now and
+/// then for two hours. False: it is still there, so its removal was cancelled.
+fn wait_gone(mut installed: impl FnMut() -> bool, mut sleep: impl FnMut(Duration)) -> bool {
+    let mut waited = Duration::ZERO;
+    while installed() {
+        if waited >= Duration::from_secs(2 * 3600) {
+            return false;
         }
+        let step = Duration::from_secs(if waited < Duration::from_secs(300) { 2 } else { 30 });
+        sleep(step);
+        waited += step;
     }
-    // Not the search show() asked for: these rows instead, under an
-    // empty box (so Delete acts on a row).
-    a.quiet = true;
-    unsafe { SetWindowTextW(a.edit, w("").as_ptr()) };
-    a.quiet = false;
-    a.query.clear();
-    a.seq += 1;
-    LATEST.store(a.seq, Ordering::Relaxed);
+    true
+}
+
+/// A program is gone. The person may be busy elsewhere by now, or typing here: nothing opens
+/// and nothing they wrote changes. What it left behind waits in a row on top of the recent
+/// searches and of the installed programs.
+fn on_uninstalled(u: Box<Uninstalled>) {
+    let a = app();
+    a.leftovers.retain(|x| x.name != u.name);
+    if programs_query(&a.query).is_some() && a.usage.is_none() {
+        let rest = if u.leftovers.is_empty() {
+            "ولم يُعثر على بقايا"
+        } else {
+            "وتظهر بقاياه أعلى القائمة عند البحث التالي"
+        };
+        a.status = format!("أُزيل «{}»، {rest}", u.name);
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    }
+    if !u.leftovers.is_empty() {
+        a.leftovers.push(*u);
+    }
+}
+
+/// One row for each removed program (named like `words`) that still has folders here.
+fn leftover_items(words: &str) -> Vec<Item> {
+    let a = app();
+    a.leftovers.iter_mut().for_each(|u| u.leftovers.retain(|(f, _)| Path::new(f).is_dir()));
+    a.leftovers.retain(|u| !u.leftovers.is_empty());
+    let words = words.to_lowercase();
+    a.leftovers
+        .iter()
+        .filter(|u| u.name.to_lowercase().contains(&words))
+        .map(|u| {
+            let total = u.leftovers.iter().map(|(_, n)| n).sum();
+            Item {
+                name: format!("بقايا «{}»", u.name),
+                dir: format!("{}  ·  {}", folders_ar(u.leftovers.len()), ltr(&human_size(total))),
+                leftover: true,
+                ..blank(&u.name)
+            }
+        })
+        .collect()
+}
+
+/// A row with nothing but its path.
+fn blank(path: &str) -> Item {
+    Item { path: path.to_string(), ..item("/", false) }
+}
+
+/// The folders program `name` left, as rows: Delete sends one to the Recycle Bin, after asking.
+fn show_leftovers(name: &str) {
+    let a = app();
+    let Some(u) = a.leftovers.iter().find(|u| u.name == name) else { return };
+    // Not a search: these rows are the answer.
+    next_seq();
+    a.shown_seq = a.seq;
+    set_busy(false);
     a.items = u
         .leftovers
         .iter()
@@ -4267,17 +5938,13 @@ fn on_uninstalled(u: Box<Uninstalled>) {
             it
         })
         .collect();
-    a.status = if !u.gone {
-        format!("لم تكتمل إزالة «{}»: ما زال في قائمة البرامج", u.name)
-    } else if u.leftovers.is_empty() {
-        format!("أُزيل «{}»، ولم يُعثر على بقايا", u.name)
-    } else {
-        format!("أُزيل «{}». بقايا محتملة: اختر ما تحذفه بـ Delete (إلى سلة المحذوفات)", u.name)
-    };
+    a.status = format!("بقايا محتملة من «{name}»: اختر ما تحذفه بـ Delete (إلى سلة المحذوفات)");
     a.sel = 0;
-    a.top = 0;
+    a.top = 0.0;
     a.snap_list = true;
+    unhover_rows();
     layout();
+    request_preview();
 }
 
 fn on_deleted(d: Box<Deleted>) {
@@ -4294,20 +5961,31 @@ fn on_deleted(d: Box<Deleted>) {
         a.status += &format!("  ·  تُخطّي {} (مستخدم الآن أو بلا صلاحية)", files_ar(r.skipped.len() as u64));
     }
     // Gone: off the list now (the index catches up by itself).
+    let map_before = if pane() == Pane::Map { map_tiles() } else { Vec::new() };
     if r.error.is_none() && !Path::new(&d.path).exists() {
-        a.items.retain(|it| it.path != d.path);
-        a.sel = a.sel.min(a.items.len().saturating_sub(1));
-        ensure_visible();
+        if let Some(i) = a.items.iter().position(|it| it.path == d.path) {
+            // It fades, and the rows below close the gap; the list never ends on an empty row.
+            a.gone_row = Some((Instant::now(), i, a.items.remove(i)));
+            unhover_rows();
+            a.sel = if a.sel > i { a.sel - 1 } else { a.sel }.min(a.items.len().saturating_sub(1));
+            ensure_visible();
+            anim_start();
+        }
     } else if let Some(it) = a.items.iter_mut().find(|it| it.path == d.path) {
         it.size = it.size.map(|n| n.saturating_sub(r.bytes));
     }
-    if let Some((dir, total)) = a.usage.as_mut() {
+    if let Some((_, total)) = a.usage.as_mut() {
         let new_total: u64 = a.items.iter().filter_map(|it| it.size).sum();
         *total = new_total;
+        // The bars and the map move to the new parts from where they are.
+        let grow = a.bars_anim.map_or(1.0, |t0| eased(t0, BARS_MS));
         for it in &mut a.items {
+            it.share_from += (it.share - it.share_from) * grow;
             it.share = if new_total > 0 { it.size.unwrap_or(0) as f32 / new_total as f32 } else { 0.0 };
         }
-        let _ = dir;
+        a.bars_anim = Some(Instant::now());
+        a.map_anim = Some(MapAnim { t0: Instant::now(), step: MapStep::Shift, old: map_before });
+        anim_start();
     }
     layout();
     request_preview();
@@ -4338,7 +6016,9 @@ fn on_deleted(d: Box<Deleted>) {
 /// mouse, or under the row when opened from the keyboard.
 fn context_menu(i: usize, at: Option<POINT>) {
     let a = app();
-    let Some(it) = a.items.get(i).filter(|it| !it.history) else { return };
+    let Some(it) = a.items.get(i).filter(|it| !it.history && !it.leftover) else { return };
+    // (it holds back new results until the menu's choice is done, so `i` stays this row)
+    let _modal = Modal::new();
     let path = it.path.clone();
     let program = it.program.is_some();
     let calc = it.calc;
@@ -4349,8 +6029,8 @@ fn context_menu(i: usize, at: Option<POINT>) {
     a.sel = i;
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
     let pt = at.unwrap_or_else(|| {
-        let row = (i.saturating_sub(a.top)) as i32;
-        let mut p = POINT { x: scale(62), y: head() + scale(PAD) / 2 + (row + 1) * scale(row_h()) - scale(8) };
+        let row = (i as f32 + 1.0 - a.top).clamp(1.0, max_rows() as f32);
+        let mut p = POINT { x: scale(62), y: head() + scale(PAD) / 2 + (row * scale(row_h()) as f32) as i32 - scale(8) };
         unsafe { ClientToScreen(a.hwnd, &mut p) };
         p
     });
@@ -4360,9 +6040,7 @@ fn context_menu(i: usize, at: Option<POINT>) {
             let m = CreatePopupMenu();
             let label = w(if calc { "نسخ الناتج" } else { "فتح الإعداد" });
             AppendMenuW(m, MF_STRING, CMD_REVEAL as usize, label.as_ptr());
-            a.menu_up = true;
             let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LAYOUTRTL, pt.x, pt.y, 0, a.hwnd, std::ptr::null()) as u32;
-            a.menu_up = false;
             DestroyMenu(m);
             if cmd == CMD_REVEAL {
                 open(i, false);
@@ -4376,9 +6054,7 @@ fn context_menu(i: usize, at: Option<POINT>) {
             let (remove, folder) = (w("إزالة البرنامج…\tDelete"), w("فتح مجلد التثبيت"));
             AppendMenuW(m, MF_STRING, CMD_DELETE as usize, remove.as_ptr());
             AppendMenuW(m, MF_STRING, CMD_REVEAL as usize, folder.as_ptr());
-            a.menu_up = true;
             let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LAYOUTRTL, pt.x, pt.y, 0, a.hwnd, std::ptr::null()) as u32;
-            a.menu_up = false;
             DestroyMenu(m);
             match cmd {
                 CMD_DELETE => uninstall(i),
@@ -4414,7 +6090,6 @@ fn context_menu(i: usize, at: Option<POINT>) {
         // Shift+right-click: the extended items too, as in Explorer.
         let extended = GetKeyState(VK_SHIFT as i32) < 0;
         let shell = shell_menu::fill(&path, a.hwnd, m, (count + 1) as u32, extended);
-        a.menu_up = true;
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LAYOUTRTL, pt.x, pt.y, 0, a.hwnd, std::ptr::null()) as u32;
         match cmd {
             0 => {}
@@ -4436,7 +6111,6 @@ fn context_menu(i: usize, at: Option<POINT>) {
             }
             _ => {}
         }
-        a.menu_up = false;
         drop(shell);
         DestroyMenu(m);
     }
@@ -4486,39 +6160,77 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             a.edit_brush as LRESULT
         }
+        WM_RESULTS | WM_DELETED | WM_UNINSTALLED if a.menu_up => {
+            a.held.push((msg, lp));
+            0
+        }
         WM_RESULTS => {
             let ans = unsafe { Box::from_raw(lp as *mut Answer) };
             on_results(ans);
             0
         }
-        WM_TIMER if wp == TIMER_ANIM => {
+        WM_FRAME => {
             anim_tick();
+            // (painted before the next one is asked for: frames never pile up)
+            unsafe { UpdateWindow(hwnd) };
+            FRAME_DUE.store(false, Ordering::Release);
+            0
+        }
+        WM_APPS => {
+            // The first list of apps came after a search that needed it.
+            if unsafe { IsWindowVisible(hwnd) } != 0
+                && a.usage_asked.is_none()
+                && !a.query.trim().is_empty()
+                && !stale()
+                && a.sel == 0
+                && a.top == 0.0
+            {
+                search();
+            }
             0
         }
         WM_TIMER if wp == TIMER_RETRY => {
             unsafe { KillTimer(hwnd, TIMER_RETRY) };
-            search();
+            if a.menu_up {
+                unsafe { SetTimer(hwnd, TIMER_RETRY, 1000, None) };
+            } else {
+                retry();
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_BUSY => {
+            set_busy(stale() && a.hide_anim.is_none() && unsafe { IsWindowVisible(hwnd) } != 0);
+            0
+        }
+        WM_TIMER if wp == TIMER_COPIED => {
+            unsafe { KillTimer(hwnd, TIMER_COPIED) };
+            if let Some((t0, _, leaving)) = &mut a.copied {
+                (*t0, *leaving) = (Instant::now(), true);
+                anim_start();
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_FRONT => {
+            unsafe { KillTimer(hwnd, TIMER_FRONT) };
+            hide_if_behind();
             0
         }
         WM_MOUSEMOVE => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-            let h = row_at(x, y);
-            let b = btn_at(x, y);
-            if h != a.hover || b != a.hover_btn {
-                a.hover = h;
-                a.hover_btn = b;
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            a.mouse_in = true;
+            if let Some(grip) = a.bar_drag {
+                drag_bar(y, grip);
             }
+            hover_at(x, y);
             // Told when the mouse leaves, to unlight a button.
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             unsafe { TrackMouseEvent(&mut tme) };
             0
         }
         MOUSE_LEFT => {
-            if a.hover.is_some() || a.hover_btn.is_some() {
-                a.hover = None;
-                a.hover_btn = None;
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            a.mouse_in = false;
+            if a.bar_drag.is_none() {
+                set_hover(None, None, false);
             }
             0
         }
@@ -4526,13 +6238,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND)) };
             1
         }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEWHEEL if a.hide_anim.is_some() => 0,
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if a.bar_drag.take().is_some() {
+                unsafe { ReleaseCapture() };
+                hover_here();
+            }
+            0
+        }
+        // A finger on the results scrolls them; a tap selects, as a click does, a second one opens,
+        // and a long press is a right-click. (Elsewhere touches become mouse clicks by themselves.)
+        WM_POINTERDOWN if a.hide_anim.is_none() && a.touch.is_none() && is_touch(wp) => {
+            let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            unsafe { ScreenToClient(hwnd, &mut p) };
+            if row_at(p.x, p.y).is_none() || bar_at(p.x, p.y) {
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
+            a.touch = Some(Touch { id: (wp & 0xFFFF) as u32, x: p.x, y: p.y, top: a.top_glide.now(SCROLL_MS), moved: false, since: Instant::now() });
+            0
+        }
+        WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED if a.touch.as_ref().is_some_and(|t| t.id == (wp & 0xFFFF) as u32) => {
+            let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            unsafe { ScreenToClient(hwnd, &mut p) };
+            if msg == WM_POINTERCAPTURECHANGED {
+                a.touch = None;
+                return 0;
+            }
+            if let Some(t) = &mut a.touch {
+                t.moved |= (p.y - t.y).abs().max((p.x - t.x).abs()) > scale(8);
+                if t.moved {
+                    scroll_to(t.top + (t.y - p.y) as f32 / scale(row_h()) as f32, false);
+                }
+            }
+            if msg == WM_POINTERUP
+                && let Some(t) = a.touch.take()
+                && !t.moved
+            {
+                tap(&t);
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+            a.pressed.clear();
+            if bar_at(x, y) {
+                // On the mark: hold it there. Elsewhere on its track: bring it under the mouse.
+                if let Some((_, _, top, h)) = bar_geom() {
+                    let grip = if (top..top + h).contains(&y) { y - top } else { h / 2 };
+                    a.bar_drag = Some(grip);
+                    unsafe { SetCapture(hwnd) };
+                    drag_bar(y, grip);
+                }
+                return 0;
+            }
             if let Some(b) = btn_at(x, y) {
-                a.hover_btn = None;
                 match b {
                     Btn::Usage if a.usage.is_some() => exit_usage(),
-                    Btn::Usage => usage_of_selection(),
+                    Btn::Usage => act(Act::Usage),
+                    Btn::Map => toggle_map(),
                     // The toggle flips the preview both ways; ✕ closes it.
                     Btn::Toggle | Btn::Close => toggle_preview(),
                     Btn::Chip(i) => apply_chip(i),
@@ -4545,13 +6308,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 unsafe { SetFocus(a.edit) };
                 return 0;
             }
-            if let Some(i) = row_at(x, y) {
+            if let Some(t) = map_at(x, y).filter(|t| t.rest > 0) {
+                // The small ones together: the list goes to the first of them.
+                select(t.item);
+            } else if let Some(i) = item_at(x, y) {
                 if a.items[i].history {
                     apply_history(i);
                 } else {
-                    a.sel = i;
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-                    request_preview();
+                    a.pressed = a.items[i].path.clone();
+                    select(i);
                     // Held and moved past the drag distance: drag the file out.
                     let mut p = POINT { x, y };
                     unsafe { ClientToScreen(hwnd, &mut p) };
@@ -4564,13 +6329,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 unsafe { GetWindowRect(hwnd, &mut before) };
                 a.show_anim = None;
                 a.win_t0 = None;
+                // (new results wait: they would pull the window back to its old place)
+                let modal = Modal::new();
                 unsafe {
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
                     ReleaseCapture();
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                 }
+                drop(modal);
                 let mut after: RECT = unsafe { std::mem::zeroed() };
                 unsafe { GetWindowRect(hwnd, &mut after) };
                 if (after.left, after.top) != (before.left, before.top) {
+                    a.anchor = (after.left, after.right - after.left, after.top);
                     save_window_pos(Some((after.left, after.top)));
                 }
             }
@@ -4591,14 +6361,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-            if let Some(i) = row_at(x, y) {
+            if let Some(i) = item_at(x, y) {
                 let mut p = POINT { x, y };
                 unsafe { ClientToScreen(hwnd, &mut p) };
                 context_menu(i, Some(p));
             } else if a.window_pos.is_some() {
                 let mut p = POINT { x, y };
                 unsafe { ClientToScreen(hwnd, &mut p) };
-                a.menu_up = true;
+                let modal = Modal::new();
                 let cmd = unsafe {
                     let m = CreatePopupMenu();
                     let label = w("إعادة للمنتصف");
@@ -4607,7 +6377,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     DestroyMenu(m);
                     cmd
                 };
-                a.menu_up = false;
+                drop(modal);
                 if cmd as usize == CMD_RESET_POS {
                     reset_window_pos();
                 }
@@ -4620,7 +6390,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         },
         WM_LBUTTONDBLCLK => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-            if let Some(i) = row_at(x, y).filter(|&i| !a.items[i].history) {
+            // (the rows may have changed between the clicks: only what was clicked first opens)
+            if let Some(i) = item_at(x, y).filter(|&i| !a.items[i].history && a.items[i].path == a.pressed && !bar_at(x, y)) {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
                 open(i, ctrl);
             }
@@ -4628,18 +6399,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
-            let n = a.items.len();
-            if n > MAX_ROWS {
-                let top = a.top as i32 - delta.signum() * 3;
-                a.top = top.clamp(0, (n - MAX_ROWS) as i32) as usize;
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-            }
+            // A wheel's notch glides; a touchpad's small steps are followed as they come.
+            let notch = delta.unsigned_abs() >= WHEEL_DELTA;
+            scroll_to(a.top + wheel_rows(delta), notch);
             0
         }
         WM_DPICHANGED => {
             set_fonts((wp & 0xFFFF) as u32);
             if lp != 0 {
                 let sr = unsafe { &*(lp as *const RECT) };
+                a.work = work_area(unsafe { MonitorFromRect(sr, MONITOR_DEFAULTTONEAREST) });
+                a.anchor = (sr.left, total_width(), sr.top);
                 unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), sr.left, sr.top, total_width(), window_height(), SWP_NOZORDER | SWP_NOACTIVATE) };
             }
             layout();
@@ -4697,9 +6467,9 @@ fn main() {
     unsafe { gdip::GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
     // OLE, not just COM: the shell's "Copy" puts a data object on the clipboard.
     let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
-    let class = w(CLASS);
+    let class = w(&format!("{CLASS}{}", test_name().unwrap_or_default()));
     // One instance: a second start shows the first one's window.
-    let mutex = w(r"Local\QasdSearchWindow");
+    let mutex = w(&format!(r"Local\QasdSearchWindow{}", test_name().unwrap_or_default()));
     unsafe {
         CreateMutexW(std::ptr::null(), 0, mutex.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -4734,7 +6504,7 @@ fn main() {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class.as_ptr(),
             title.as_ptr(),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN, // (painting over the search box would make its text blink)
             0,
             0,
             WIDTH,
@@ -4765,15 +6535,18 @@ fn main() {
             std::ptr::null(),
         )
     };
-    let cue = w("ابحث عن ملف أو مجلد…");
+    let cue = w("ابحث عن ملف أو مجلد…\u{200F}");
     unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize) };
 
     let (tx, rx) = std::sync::mpsc::channel();
     let hw = hwnd as usize;
     std::thread::spawn(move || worker(rx, hw));
+    let (slow_tx, slow_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || worker(slow_rx, hw));
     let (ptx, prx) = std::sync::mpsc::channel();
     std::thread::spawn(move || preview_thread(prx, hw));
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let _ = PACER.set(std::thread::spawn(move || pacer(hw)).thread().clone());
+    let dpi = test_dpi().unwrap_or(unsafe { GetDpiForWindow(hwnd) }.max(96));
     let cfg = qasd::config::Config::load();
     let (hotkey_mods, hotkey_vk) = qasd::config::parse_hotkey(&cfg.hotkey).unwrap_or((MOD_ALT, b'Q' as u32));
     let hotkey_label = qasd::config::format_hotkey(hotkey_mods, hotkey_vk).unwrap_or_else(|| "Alt+Q".to_string());
@@ -4786,7 +6559,29 @@ fn main() {
         edit_brush: std::ptr::null_mut(),
         items: Vec::new(),
         sel: 0,
-        top: 0,
+        top: 0.0,
+        pending: Pending::default(),
+        pending_move: 0,
+        picked: None,
+        usage_hist: None,
+        typed: String::new(),
+        held: Vec::new(),
+        usage_asked: None,
+        pressed: String::new(),
+        work: work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) }),
+        anchor: (0, 0, 0),
+        bar_drag: None,
+        touch: None,
+        last_tap: None,
+        mouse_in: false,
+        glows: Vec::new(),
+        leftovers: Vec::new(),
+        gone_row: None,
+        copied: None,
+        busy: None,
+        indexing: false,
+        map_on: cfg.map,
+        map_anim: None,
         sel_glide: Glide::at(0.0),
         top_glide: Glide::at(0.0),
         win_t0: None,
@@ -4803,6 +6598,7 @@ fn main() {
         seq: 0,
         shown_seq: 0,
         jobs: tx,
+        slow_jobs: slow_tx,
         icons: HashMap::new(),
         images: 0,
         query: String::new(),
@@ -4827,6 +6623,7 @@ fn main() {
         bars_anim: None,
         preview_anim: None,
         window_pos: cfg.window_pos,
+        window_w: cfg.window_w,
     });
     APP.store(Box::into_raw(app), Ordering::Relaxed);
     unsafe { SendMessageW(edit, WM_SETFONT, crate::app().fonts.input as usize, 1) };
@@ -4860,7 +6657,7 @@ fn main() {
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && msg.hwnd == edit && key(msg.wParam as u32) {
+        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && msg.hwnd == edit && key(msg.wParam as u32, msg.lParam & (1 << 30) != 0) {
             continue;
         }
         // (Enter and Esc would beep in a single-line EDIT.)
@@ -4929,5 +6726,168 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!g.moving(5), "a finished glide stops");
         assert_eq!(g.now(5), 3.0);
+    }
+
+    #[test]
+    fn a_request_runs_only_on_the_results_it_was_made_for() {
+        let open = Act::Open { reveal: false };
+        let mut p = Pending::default();
+        assert_eq!(p.due(1), None, "nothing was asked");
+        p.ask(5, open);
+        assert_eq!(p.due(5), Some(open));
+        assert_eq!(p.due(5), None, "one press, one open");
+        p.ask(5, open);
+        assert_eq!(p.due(6), None, "the text changed: another search answered");
+        assert_eq!(p.due(5), None, "and it does not come back");
+        p.ask(7, open);
+        p.cancel();
+        assert_eq!(p.due(7), None, "the window closed");
+        p.ask(8, open);
+        p.ask(8, Act::Copy);
+        assert_eq!(p.due(8), Some(Act::Copy), "the last key pressed wins");
+    }
+
+    #[test]
+    fn small_wheel_steps_add_up_to_a_notch() {
+        assert_eq!(wheel_rows(-120), 3.0);
+        assert_eq!(wheel_rows(240), -6.0);
+        let mut top = 0.0;
+        (0..40).for_each(|_| top += wheel_rows(-3));
+        assert!((top - 3.0f32).abs() < 1e-3, "forty steps of 3 are one notch, not forty: {top}");
+        assert!(wheel_rows(-1).abs() < 0.03);
+    }
+
+    #[test]
+    fn only_moving_and_deleting_text_repeat() {
+        for k in [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT] {
+            assert!(repeats(k, false, false));
+        }
+        assert!(repeats(VK_BACK, true, false), "Ctrl+Backspace deletes word after word");
+        for k in [VK_RETURN, VK_ESCAPE, VK_DELETE, VK_BACK, VK_F5, b'U' as u16, b'1' as u16] {
+            assert!(!repeats(k, k > 0x30, false), "{k:#x}");
+        }
+        assert!(!repeats(VK_UP, false, true), "Alt+Up goes up one folder a press");
+    }
+
+    #[test]
+    fn a_window_returns_to_the_exact_place_it_was_put() {
+        let wr = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        // Put at 1180,500 while 720 wide; then the preview widens it, and closes again.
+        let home = (1180, 720, 500);
+        assert_eq!(place_at(home, 720, 500, wr), (1180, 500));
+        assert_eq!(place_at(home, 1080, 500, wr), (840, 500), "widened, kept on the screen");
+        assert_eq!(place_at(home, 720, 900, wr), (1180, 140), "taller, kept on the screen");
+        assert_eq!(place_at(home, 720, 500, wr), (1180, 500));
+        // Another monitor, left of the first.
+        let left = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+        assert_eq!(place_at((-1900, 720, 40), 1080, 500, left), (-1920, 40));
+    }
+
+    #[test]
+    fn nothing_is_wider_or_taller_than_the_screen() {
+        assert_eq!(columns(1920, Pane::Preview), (720, 360));
+        assert_eq!(columns(1920, Pane::Map), (600, 480), "the map takes the preview's place, not more");
+        assert_eq!(columns(1920, Pane::None), (720, 0));
+        assert_eq!(columns(683, Pane::Map), (667, 0), "no room for both: the results alone");
+        for avail in 400..2000 {
+            for side in [Pane::None, Pane::Preview, Pane::Map] {
+                let (l, s) = columns(avail, side);
+                assert!(l + s + 2 * EDGE <= avail && l >= 380, "{avail} {side:?}: {l} {s}");
+            }
+        }
+        assert_eq!(fit_rows(1040, HEAD, ROW), 8);
+        assert_eq!(fit_rows(384, HEAD + CHIPS_H, ROW), 4);
+        assert_eq!(fit_rows(200, HEAD, ROW), 2);
+    }
+
+    #[test]
+    fn the_map_groups_what_is_too_small_to_see() {
+        let sizes = [500, 0, 300, 5, 150, 4, 3];
+        let total = sizes.iter().sum();
+        assert_eq!(map_split(&sizes, total, 0.01), (vec![0, 2, 4], vec![3, 5, 6]), "largest first; empty ones left out");
+        assert_eq!(map_split(&[500, 300, 1], 801, 0.01), (vec![0, 1, 2], vec![]), "one left over is itself");
+        assert_eq!(map_split(&[1, 1, 1], 1_000_000, 0.01).0.len(), 1, "never only a group");
+        assert_eq!(map_split(&[], 0, 0.01), (vec![], vec![]));
+        assert_eq!(map_split(&[0, 0], 0, 0.01), (vec![], vec![]));
+        let (own, rest) = map_split(&vec![10; 2000], 20_000, 0.0);
+        assert_eq!((own.len(), rest.len()), (TILES_MAX, 2000 - TILES_MAX));
+    }
+
+    #[test]
+    fn the_map_goes_through_the_folder_you_open_or_leave() {
+        assert_eq!(map_step("/", "/C:"), MapStep::In("C:".into()));
+        assert_eq!(map_step("/C:", "/C:/a/b"), MapStep::In("a".into()), "from two levels up");
+        assert_eq!(map_step("/C:/a/b", "/C:"), MapStep::Out("a".into()));
+        assert_eq!(map_step("/D:/x", "/"), MapStep::Out("D:".into()));
+        assert_eq!(map_step("/C:/a", "/C:/a"), MapStep::Shift);
+        assert_eq!(map_step("/C:/a", "/D:"), MapStep::Fade);
+        let (full, door) = ([0.0, 0.0, 400.0, 300.0], [100.0, 50.0, 80.0, 60.0]);
+        assert_eq!(zoomed(door, full, full), door, "nothing moved yet");
+        assert_eq!(zoomed(door, between(full, door, 1.0), full), full, "at the end the folder fills the map");
+    }
+
+    #[test]
+    fn a_cancelled_uninstall_says_nothing_and_a_late_one_is_caught() {
+        let mut asked = 0;
+        // It hands over to a copy of itself and leaves the list 20 minutes later.
+        let mut waited = Duration::ZERO;
+        let mut slept = 0;
+        assert!(wait_gone(
+            || {
+                asked += 1;
+                asked < 180
+            },
+            |d| {
+                waited += d;
+                slept += 1;
+            }
+        ));
+        assert!(waited > Duration::from_secs(300), "{waited:?}");
+        assert!(!wait_gone(|| true, |_| slept += 1), "still installed: cancelled");
+        assert!(wait_gone(|| false, |_| panic!("gone at once: no waiting")));
+    }
+
+    #[test]
+    fn tab_goes_round_the_settings_both_ways() {
+        use settings_win::{Hit, next_focus};
+        let order = [Hit::Hotkey, Hit::Removable, Hit::Drive(0), Hit::Save, Hit::Cancel];
+        assert_eq!(next_focus(&order, None, false), Some(Hit::Hotkey));
+        assert_eq!(next_focus(&order, None, true), Some(Hit::Cancel));
+        assert_eq!(next_focus(&order, Some(Hit::Cancel), false), Some(Hit::Hotkey));
+        assert_eq!(next_focus(&order, Some(Hit::Hotkey), true), Some(Hit::Cancel));
+        assert_eq!(next_focus(&order, Some(Hit::SkipRemove(3)), false), Some(Hit::Hotkey), "one that is gone");
+        assert_eq!(next_focus(&[], None, true), None);
+    }
+
+    #[test]
+    fn colors_mix_channel_by_channel() {
+        assert_eq!(mix(0x000000, 0xFFFFFF, 0.0), 0x000000);
+        assert_eq!(mix(0x000000, 0xFFFFFF, 1.0), 0xFFFFFF);
+        assert_eq!(mix(0x102030, 0x304050, 0.5), 0x203040);
+        assert_eq!(mix(0xFF0000, 0x0000FF, 2.0), 0x0000FF, "never past the end");
+    }
+
+    #[test]
+    fn nouns_follow_their_numbers() {
+        let of = |n| items_ar(n);
+        assert_eq!(
+            [of(2), of(3), of(11), of(100), of(103), of(1986), of(2000)],
+            ["عنصران", "3 عناصر", "11 عنصراً", "100 عنصر", "103 عناصر", "1986 عنصراً", "2000 عنصر"]
+        );
+    }
+
+    #[test]
+    fn long_paths_break_at_folders() {
+        let fit = |s: &str| s.chars().count() <= 10;
+        assert_eq!(dialog::pieces(r"C:\ab\cdef\gh.txt", fit), [r"C:\ab\", r"cdef\", "gh.txt"]);
+        assert_eq!(dialog::pieces("abcdefghijklm", fit), ["abcdefghij", "klm"]);
+        let long = dialog::shorten(dialog::pieces(&"x".repeat(200), fit));
+        assert_eq!((long.len(), long[3].as_str()), (6, "…"));
+    }
+
+    #[test]
+    fn only_duplicate_searches_are_slow() {
+        assert!(slow("DUPE: in:x") && slow("photo dupes:all"));
+        assert!(!slow("dupe") && !slow("size:>1gb report"));
     }
 }

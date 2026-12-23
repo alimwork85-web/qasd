@@ -127,6 +127,12 @@ fn search_pool() -> &'static rayon::ThreadPool {
     pool()
 }
 
+/// `dupe:` reads its files here: on the search threads, every search typed meanwhile would wait for the disk.
+fn dupes_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("qasd-dupes-{i}")).build().unwrap())
+}
+
 /// When a search last started (`now_ns`): a minute on, the search threads'
 /// kept blocks go back (`alloc::drain`) if the warmer didn't send them.
 static LAST_SEARCH: AtomicU64 = AtomicU64::new(0);
@@ -369,7 +375,7 @@ impl Engine {
         let (cands, _) = self.s.with_names(q.scope.as_deref(), |live| search_pool().install(|| crate::dupes::candidates(live, q)))?;
         let _hold = walk::Hold::new();
         let max_groups = q.dupe_groups.unwrap_or(crate::dupes::MAX_GROUPS);
-        let groups = search_pool().install(|| crate::dupes::groups_limit(cands, max_groups));
+        let groups = dupes_pool().install(|| crate::dupes::groups_limit(cands, max_groups));
         let file_limit = if q.dupe_groups.is_some() && !q.limit_set { usize::MAX } else { q.limit };
         let mut found = Vec::new();
         for (n, g) in groups.into_iter().enumerate() {

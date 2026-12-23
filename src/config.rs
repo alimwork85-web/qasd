@@ -21,11 +21,24 @@ pub struct Config {
     pub hotkey: String,
     /// Saved top-left window position (`None` = centered on cursor monitor).
     pub window_pos: Option<(i32, i32)>,
+    /// The window's width (at 96 DPI) when it was put there.
+    pub window_w: Option<i32>,
+    /// Show the map in the disk usage view.
+    pub map: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { preview: true, drives: Vec::new(), removable: true, skip: Vec::new(), hotkey: "Alt+Q".to_string(), window_pos: None }
+        Self {
+            preview: true,
+            drives: Vec::new(),
+            removable: true,
+            skip: Vec::new(),
+            hotkey: "Alt+Q".to_string(),
+            window_pos: None,
+            window_w: None,
+            map: true,
+        }
     }
 }
 
@@ -55,6 +68,8 @@ impl Config {
             let (k, v) = (k.trim(), v.trim());
             match k {
                 "preview" => cfg.preview = v != "0",
+                "map" => cfg.map = v != "0",
+                "window_w" => cfg.window_w = v.parse().ok().filter(|w| (200..=4000).contains(w)),
                 "removable" => cfg.removable = v != "0",
                 "drives" => {
                     cfg.drives = v
@@ -101,12 +116,12 @@ impl Config {
         let skip_str = self.skip.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(";");
         let hotkey = if parse_hotkey(&self.hotkey).is_some() { self.hotkey.as_str() } else { "Alt+Q" };
         let pos_line = match self.window_pos {
-            Some((x, y)) => format!("window_pos={x},{y}\n"),
+            Some((x, y)) => format!("window_pos={x},{y}\n{}", self.window_w.map(|w| format!("window_w={w}\n")).unwrap_or_default()),
             None => String::new(),
         };
         let body = format!(
-            "preview={}\ndrives={drives_str}\nremovable={}\nskip={skip_str}\nhotkey={hotkey}\n{pos_line}",
-            self.preview as u8, self.removable as u8
+            "preview={}\nmap={}\ndrives={drives_str}\nremovable={}\nskip={skip_str}\nhotkey={hotkey}\n{pos_line}",
+            self.preview as u8, self.map as u8, self.removable as u8
         );
         std::fs::write(path, body)
     }
@@ -253,6 +268,7 @@ mod tests {
         assert!(legacy.drives.is_empty());
         assert_eq!(legacy.hotkey, "Alt+Q");
         assert_eq!(legacy.window_pos, None);
+        assert_eq!((legacy.window_w, legacy.map), (None, true));
 
         let cfg = Config {
             preview: false,
@@ -261,6 +277,8 @@ mod tests {
             skip: vec![r"D:\VMs".into(), r"E:\backup".into()],
             hotkey: "Ctrl+Space".into(),
             window_pos: Some((-1200, 150)),
+            window_w: Some(1080),
+            map: false,
         };
         cfg.save_to(&p).unwrap();
         let loaded = Config::load_from(&p);
@@ -270,6 +288,7 @@ mod tests {
         assert_eq!(loaded.skip, vec![r"D:\VMs", r"E:\backup"]);
         assert_eq!(loaded.hotkey, "Ctrl+Space");
         assert_eq!(loaded.window_pos, Some((-1200, 150)));
+        assert_eq!((loaded.window_w, loaded.map), (Some(1080), false));
 
         std::fs::write(&p, "window_pos=bad\n").unwrap();
         assert_eq!(Config::load_from(&p).window_pos, None);

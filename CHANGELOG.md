@@ -4,6 +4,64 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 ---
 
+## Next version (not released) / الإصدار القادم (لم يُنشر)
+
+### English
+
+**Disk usage map:** `Ctrl+U` now shows a map beside the list: each item is a rectangle as large as its share, and what is safe to delete is green. Click to select, double-click a folder to zoom into it, `Ctrl+M` to hide the map.
+
+**Smoother motion:** Animations follow the screen's own refresh, and nothing runs when nothing moves. A deleted row fades and the rows below close the gap, a check mark confirms a copy, a thin line shows when a search takes longer than about 0.2 s, and rows and buttons light up softly under the mouse.
+
+**Scrolling:** Touchpads scroll by their small steps, touch screens by a finger, and the scroll mark can be dragged. `Home` and `End` go to the first and last result when the search box is empty.
+
+**Settings window:** It fits any screen and zoom, scrolls when it has to, keeps Save and Cancel in view, and works from the keyboard (`Tab`, `Shift+Tab`, `Space`, `Enter`).
+
+**Fixes:**
+
+- `Enter`, `Ctrl+1..9`, copy, delete and the menus no longer act on the results of an earlier search when you type fast.
+- Holding `Enter` opens a file once, and holding `Esc` in disk usage no longer closes the window too.
+- The window keeps its width and its exact place when the preview opens and closes.
+- The search text no longer flickers during animations.
+- The window no longer stays on top after a menu or question closes because you clicked another program.
+- Removing a program no longer brings the window up or erases what you typed. The folders it left are offered once it is really gone.
+- Disk usage says why a folder can't be shown, and tries again by itself while the first index is being built.
+- `Esc` out of disk usage brings back what you had typed.
+- A slow `dupe:` search no longer holds up the searches typed after it.
+- Questions show long paths whole, and a program's publisher on a line of its own.
+- Drive names read correctly in the settings, long Arabic names end with their dots on the correct side, and the keys shown in disk usage are the ones that do something there.
+
+**Update:** unzip and run `install.cmd`.
+
+Developer / المطوّر: **Ali Alhumedi**
+
+### بالعربية
+
+**خريطة حجم المجلدات:** صار `Ctrl+U` يعرض خريطة بجانب القائمة: مستطيل لكل عنصر بقدر حجمه، والآمن للحذف بالأخضر. انقر لتحدد، وانقر المجلد مرتين لتدخله، و`Ctrl+M` يخفي الخريطة.
+
+**حركة أنعم:** الحركة تتبع تحديث الشاشة نفسها، ولا يعمل شيء حين لا يتحرك شيء. الصف المحذوف يتلاشى وتصعد الصفوف التي تحته، وعلامة صح تؤكد النسخ، وخط رفيع يظهر إذا تجاوز البحث نحو 0.2 ثانية، والصفوف والأزرار تضيء بلطف تحت المؤشر.
+
+**التمرير:** لوحة اللمس تمرّر بخطواتها الصغيرة، وشاشة اللمس بالإصبع، وعلامة التمرير تُسحب. و`Home` و`End` لأول نتيجة وآخرها حين يكون مربع البحث فارغاً.
+
+**نافذة الإعدادات:** تتسع لها أي شاشة وأي تكبير، وتُمرَّر عند الحاجة، ويبقى «حفظ» و«إلغاء» ظاهرين، وتعمل بلوحة المفاتيح (`Tab` و`Shift+Tab` و`Space` و`Enter`).
+
+**إصلاحات:**
+
+- لم يعد `Enter` و`Ctrl+1..9` والنسخ والحذف والقوائم تعمل على نتائج بحث سابق عند الكتابة السريعة.
+- إبقاء `Enter` مضغوطاً يفتح الملف مرة واحدة، وإبقاء `Esc` مضغوطاً في «حجم المجلدات» لا يغلق النافذة أيضاً.
+- النافذة تحافظ على عرضها وموضعها بالضبط عند إظهار المعاينة وإخفائها.
+- لم يعد نص البحث يومض أثناء الحركة.
+- لم تعد النافذة تبقى فوق البرامج بعد إغلاق قائمة أو سؤال بالنقر على برنامج آخر.
+- إزالة برنامج لم تعد تُظهر النافذة ولا تمسح ما كتبته، والمجلدات التي تركها تُعرض عليك بعد اكتمال إزالته فعلاً.
+- «حجم المجلدات» يقول لماذا تعذّر عرض مجلد، ويعيد المحاولة وحده أثناء بناء الفهرس الأول.
+- الخروج من «حجم المجلدات» بـ `Esc` يعيد ما كنت كتبته.
+- بحث `dupe:` البطيء لم يعد يؤخر ما تكتبه بعده.
+- الأسئلة تعرض المسارات الطويلة كاملة، وناشر البرنامج في سطر وحده.
+- أسماء الأقراص تُقرأ صحيحة في الإعدادات، ونقاط الأسماء العربية الطويلة في جهتها الصحيحة، والمفاتيح المعروضة في «حجم المجلدات» هي التي تعمل فيه فقط، والأعداد مثل «2000 عنصر» بصيغتها الصحيحة.
+
+المطوّر / الناشر: **Ali Alhumedi**
+
+---
+
 ## v0.12.0 — 2026-12-21
 
 ### English

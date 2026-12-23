@@ -77,6 +77,8 @@ Press **Alt+Q** anywhere. A search box opens over whatever you are doing, and re
 | Right-click, Menu key, or Shift+F10 | Open the file's Explorer context menu (open with, send to, copy, delete, properties, shell extensions). Shift+right-click shows the extended menu. |
 | Drag a result | Drop the file into any program: mail, editor, chat, or folder |
 | Ctrl+P | Show or hide the preview pane |
+| Ctrl+M | In disk usage: show or hide the map |
+| Home, End | First or last result, when the search box is empty (with text in it they move the cursor) |
 | Ctrl+U, the pie button, or right-click a folder | Open disk usage (see [Disk usage](#disk-usage)) |
 | Empty search box | Show recent searches. Enter runs one again, Delete removes it. |
 | Esc, or click elsewhere | Close the window |
@@ -93,7 +95,10 @@ Press **Alt+Q** anywhere. A search box opens over whatever you are doing, and re
 - The app lives in the system tray. Right-click the tray icon to start with Windows or quit.
 - It is plain Win32, so it opens instantly and uses a few MB of memory.
 - It follows the system's light or dark theme and DPI settings. Menus, confirmations and the tray icon follow it too.
-- Motion is short and rare: the window fades in, the selection glides between rows, the list scrolls smoothly, the window grows and shrinks with its results, the preview pane slides in, disk usage folders slide in from the side you went, bars grow, and the window fades out when it hides.
+- Enter and the other keys always act on the results of what is typed now: pressed before they arrive, they wait for them.
+- The list scrolls with the wheel, a touchpad, a finger, or by dragging the mark at its edge.
+- After a program is removed, folders it left behind are offered at the top of the empty search box and of `app:`. Nothing is deleted without asking.
+- Motion is short and rare: the window fades in, the selection glides between rows, the list scrolls smoothly, the window grows and shrinks with its results, the preview pane slides in, disk usage folders slide in from the side you went, the map zooms into the folder you open, a deleted row fades and the rows below close up, bars grow, and the window fades out when it hides.
 
 ---
 
@@ -139,6 +144,7 @@ Press **Ctrl+U** in the search window, click the pie button, or right-click a fo
 
 - The contents of a folder, largest first (cloud-only OneDrive files and duplicate NTFS hard links count as 0 B on disk, while keeping their logical size for search).
 - Each item's size, its share of the total, and a bar.
+- A map beside the list: each item is a rectangle as large as its share, folders darker, and what is safe to delete in green. Click one to select it, double-click a folder to go into it. The smallest items are together under «أخرى» (others). **Ctrl+M** hides the map. On screens too narrow for both, only the list shows.
 - Every drive, when no folder is selected — or the active File Explorer tab's folder if Qasd was opened from Explorer.
 
 Click any breadcrumb segment to jump up, press Enter to go in, Backspace or Alt+Up to go up, Alt+Left/Right for history, F5 to refresh, Delete to move to the Recycle Bin, and Esc to return to search. Sizes come from the index, so the view appears in a fraction of a second without reading the disk.
@@ -303,10 +309,13 @@ Short version: open an issue for bugs and ideas, run `cargo fmt` and `cargo test
 - **إعدادات Windows:** ابحث عن 55 صفحة من إعدادات ويندوز بالعربية أو الإنجليزية أو بلغة الكيبورد الخطأ (مثل «الشاشة» أو `display`).
 - **سحب النافذة وتعدد الشاشات:** اسحب النافذة من أي مساحة فارغة لحفظ موقعها، مع خيار «إعادة للمنتصف» في القائمة، وتقييدها داخل حدود الشاشة بسلاسة عبر الشاشات.
 - **Ctrl+P** يُظهر لوحة المعاينة أو يخفيها.
+- **Enter** وبقية المفاتيح تعمل دائماً على نتائج النص المكتوب الآن، فإن ضُغطت قبل وصولها انتظرتها.
+- **التمرير** بالعجلة أو لوحة اللمس أو الإصبع أو بسحب علامة التمرير، و**Home/End** لأول نتيجة وآخرها حين يكون المربع فارغاً.
+- بعد إزالة برنامج تظهر المجلدات التي تركها أعلى مربع البحث الفارغ وأعلى `app:`، ولا يُحذف منها شيء دون سؤالك.
 - عندما يكون مربع البحث فارغاً تظهر عمليات البحث السابقة.
-- **حركة قصيرة وسريعة:** التحديد ينزلق بين النتائج، والقائمة تنساب عند التمرير، والنافذة تكبر وتصغر مع عدد النتائج، ولوحة المعاينة تنزلق من جانبها، ومجلدات «حجم المجلدات» تدخل من الجهة التي ذهبت إليها، والنافذة تتلاشى حين تختفي.
+- **حركة قصيرة وسريعة:** التحديد ينزلق بين النتائج، والقائمة تنساب عند التمرير، والنافذة تكبر وتصغر مع عدد النتائج، ولوحة المعاينة تنزلق من جانبها، ومجلدات «حجم المجلدات» تدخل من الجهة التي ذهبت إليها، والخريطة تكبر داخل المجلد الذي تفتحه، والصف المحذوف يتلاشى وتصعد الصفوف التي تحته، والنافذة تتلاشى حين تختفي.
 
-**حجم المجلدات:** اضغط **Ctrl+U** لمعرفة ما يشغل مساحة القرص: المحتويات من الأكبر إلى الأصغر (مع استثناء ملفات OneDrive السحابية والروابط الصلبة المكررة من حجم القرص)، مع شريط مسار تفاعلي وتاريخ تنقل (`Alt+Left/Right` و`Alt+Up` و`F5`). وإذا استُدعي «قصد» من داخل مستكشف ويندوز فسيفتح `Ctrl+U` مباشرة على مجلد التبويب النشط. وهذا كله يُحسب من الفهرس دون قراءة القرص.
+**حجم المجلدات:** اضغط **Ctrl+U** لمعرفة ما يشغل مساحة القرص: المحتويات من الأكبر إلى الأصغر (مع استثناء ملفات OneDrive السحابية والروابط الصلبة المكررة من حجم القرص)، مع شريط مسار تفاعلي وتاريخ تنقل (`Alt+Left/Right` و`Alt+Up` و`F5`). وإذا استُدعي «قصد» من داخل مستكشف ويندوز فسيفتح `Ctrl+U` مباشرة على مجلد التبويب النشط. وبجانب القائمة **خريطة**: مستطيل لكل عنصر بقدر حجمه، والمجلدات أغمق، والآمن للحذف بالأخضر. انقر المستطيل لتحديده، وانقر المجلد مرتين لدخوله، و**Ctrl+M** يخفي الخريطة. وعلى الشاشات الضيقة تظهر القائمة وحدها. وهذا كله يُحسب من الفهرس دون قراءة القرص.
 
 **البحث من الطرفية:**
 

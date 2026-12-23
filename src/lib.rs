@@ -20,6 +20,7 @@ pub mod programs;
 pub mod query;
 pub mod settings;
 pub mod sys;
+pub mod treemap;
 pub mod usn;
 pub mod walk;
 
