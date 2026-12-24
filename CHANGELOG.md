@@ -4,6 +4,26 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 ---
 
+## v0.13.1 — 2026-12-24
+
+### English
+
+**Administrator rights on battery:** On a laptop running on battery, Windows did not start Qasd's sign-in task, so Qasd ran without administrator rights and left out the folders only administrators can read. It now starts the same way on battery and on mains power, at normal priority.
+
+**Update:** unzip and run `install.cmd` (it corrects the sign-in task).
+
+Developer / المطوّر: **Ali Alhumedi**
+
+### بالعربية
+
+**صلاحية المسؤول على البطارية:** كان ويندوز لا يشغّل مهمة «قصد» عند الدخول والحاسوب المحمول على البطارية، فيعمل «قصد» بلا صلاحية المسؤول ولا يفهرس المجلدات التي لا يقرؤها إلا المسؤول. صار يعمل بالطريقة نفسها على البطارية والكهرباء، وبأولوية عادية.
+
+**التحديث:** فكّ الضغط وشغّل `install.cmd` (وهو يصحّح المهمة).
+
+المطوّر / الناشر: **Ali Alhumedi**
+
+---
+
 ## v0.13.0 — 2026-12-23
 
 ### English

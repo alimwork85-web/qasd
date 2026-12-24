@@ -207,6 +207,16 @@ fn task_exists() -> bool {
     run_quiet("schtasks", &["/Query", "/TN", TASK])
 }
 
+/// What `schtasks` has no flags for: by default Windows doesn't start a task
+/// on battery, and runs it (and the daemon it starts) below normal priority.
+fn task_settings(task: &str) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; $t = Get-ScheduledTask -TaskPath '\\' -TaskName '{task}'; $s = $t.Settings; \
+         $s.DisallowStartIfOnBatteries = $false; $s.StopIfGoingOnBatteries = $false; $s.Priority = 5; \
+         Set-ScheduledTask -InputObject $t"
+    )
+}
+
 /// Add `dir` to the user's PATH (HKCU\Environment), through PowerShell so
 /// the change is broadcast to new terminals.
 fn add_to_path(dir: &str) -> bool {
@@ -357,6 +367,9 @@ fn install(login: bool) {
         let args = ["/Create", "/F", "/TN", TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", &tr];
         if !run_quiet("schtasks", &args) {
             die("schtasks /Create failed");
+        }
+        if !run_quiet("powershell", &["-NoProfile", "-NonInteractive", "-Command", &task_settings(TASK)]) {
+            println!("could not change the sign-in task's power settings: on battery, the daemon will start without administrator rights");
         }
         run_quiet("schtasks", &["/Run", "/TN", TASK]);
         println!("the daemon starts at sign-in as administrator");
