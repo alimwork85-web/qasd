@@ -16,6 +16,7 @@ pub mod index;
 pub mod live;
 pub mod mft;
 pub mod natural;
+pub mod picks;
 pub mod pipe;
 pub mod programs;
 pub mod query;

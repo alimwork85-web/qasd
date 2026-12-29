@@ -23,14 +23,20 @@ unicode-normalization = "0.1"
 [dependencies.windows]
 version = "0.58"
 features = [
+  "implement",
   "Win32_Foundation",
   "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
   "Win32_System_Ole",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Graphics_Gdi",
 ]
+
+# (already part of `windows`: its `implement` macro names it)
+[dependencies.windows-core]
+version = "0.58"
 
 [build-dependencies]
 embed-resource = "3"

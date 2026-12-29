@@ -12,6 +12,8 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 **Low disk space notice:** when an internal drive has less than 10 GB free (or less than a tenth of a small drive), Qasd shows one silent notification, and a click on it opens disk usage for that drive. It is not repeated until the drive has 15 GB free again (half as much again as its limit) and then runs low once more. To turn it off, right-click the tray icon and clear `التنبيه عند امتلاء القرص`. USB sticks, memory cards and drives left out of the index have no notice.
 
+**Choose several results:** Ctrl+click adds a result or takes it away, Shift+click takes every one up to it, and Shift with ↑, ↓, PgUp or PgDn does the same from the keyboard. Then drag them together, copy their paths (Ctrl+C, one on each line), or move them to the Recycle Bin (Delete, or the right-click menu). One question comes first, with how many they are, their size and what will stay. Nothing among several is ever deleted for good: what can't go to the Recycle Bin stays in its place, and Qasd says which and why. A plain click or an arrow goes back to one result.
+
 **Update:** unzip and run `install.cmd`.
 
 Developer / المطوّر: **Ali Alhumedi**
@@ -21,6 +23,8 @@ Developer / المطوّر: **Ali Alhumedi**
 **البحث بكلام عادي:** صار «صور أمس» و«pdf الشهر الماضي» و«أكبر من 500 ميجا» يُفهم كما يُقرأ: النوع والوقت (يوم آخر تعديل للملف) والحجم. واختم بـ«الأحدث» أو «الأكبر» لترتيب النتائج. والكلمة وحدها، أو ما بين علامتي تنصيص، تبقى اسم ملف، والملف الذي يحمل اسمه الكلمات كلها بترتيبها يظهر أولاً.
 
 **تنبيه امتلاء القرص:** إذا بقي في قرص داخلي أقل من 10 جيجابايت (أو أقل من عُشر القرص الصغير) يظهر إشعار واحد صامت، والنقر عليه يفتح عرض المساحة على ذلك القرص. ولا يتكرر حتى يعود في القرص 15 جيجابايت فارغة (مرة ونصف حدّه) ثم تقلّ من جديد. ولإيقافه انقر أيقونة «قصد» قرب الساعة بالزر الأيمن وأزل علامة «التنبيه عند امتلاء القرص». ولا تنبيه لذواكر USB وبطاقات الذاكرة ولا للأقراص المستثناة من الفهرس.
+
+**اختيار عدة نتائج:** النقر مع Ctrl يضيف نتيجة أو يزيلها، والنقر مع Shift يختار كل ما بينهما، وكذلك Shift مع ↑ و↓ وPgUp وPgDn من لوحة المفاتيح. ثم اسحبها معاً، أو انسخ مساراتها (Ctrl+C، كل مسار في سطر)، أو انقلها إلى سلة المحذوفات (Delete أو قائمة الزر الأيمن) بعد سؤال واحد يذكر عددها وحجمها وما لن يُنقل. ولا يُحذف شيء من المجموعة نهائياً: ما لا يمكن نقله إلى السلة يبقى في مكانه، ويخبرك «قصد» به وبالسبب. والنقر العادي أو السهم يعيدك إلى نتيجة واحدة.
 
 **التحديث:** فكّ الضغط وشغّل `install.cmd`.
 

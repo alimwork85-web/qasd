@@ -11,6 +11,7 @@
 
 #![windows_subsystem = "windows"]
 
+use qasd::picks::Picks;
 use qasd::pipe::Conn;
 use qasd::space::Space;
 use qasd::sys;
@@ -59,6 +60,8 @@ const WM_FRAME: u32 = WM_APP + 7;
 const WM_APPS: u32 = WM_APP + 8;
 /// The room on each drive (lparam: Box<Vec<Space>>).
 const WM_SPACE: u32 = WM_APP + 9;
+/// Several results went to the Recycle Bin (lparam: Box<DeletedAll>).
+const WM_DELETED_ALL: u32 = WM_APP + 10;
 const TIMER_RETRY: usize = 1;
 /// Results are late: show that work is going on.
 const TIMER_BUSY: usize = 2;
@@ -338,6 +341,10 @@ struct App {
     edit_brush: HBRUSH,
     items: Vec<Item>,
     sel: usize,
+    /// Several rows chosen together (`sel` is one of them); empty when only `sel` is.
+    picks: Picks,
+    /// The selected row was chosen by hand, not just the first one of a new list.
+    sel_by_hand: bool,
     /// The first row shown; part of a row when a touchpad or a finger stops there.
     top: f32,
     hover: Option<usize>,
@@ -1461,6 +1468,17 @@ fn window_height() -> i32 {
     head() + scale(body + if has_foot() { FOOT } else { 0 })
 }
 
+/// How many results are chosen together, and their size.
+fn picks_status() -> String {
+    let a = app();
+    let paths = picked_paths();
+    // (what is in a chosen folder is already counted in it)
+    let rows: Vec<&Item> = a.picks.rows().filter_map(|i| a.items.get(i)).collect();
+    let bytes: u64 = qasd::picks::outermost(&paths).into_iter().filter_map(|i| rows[i].size).sum();
+    let count = format!("اختير {}", items_ar(paths.len()));
+    if bytes == 0 { count } else { format!("{count}  ·  {}", ltr(&human_size(bytes))) }
+}
+
 /// The footer shows with results, a search, or something to say.
 fn has_foot() -> bool {
     let a = app();
@@ -2233,6 +2251,7 @@ fn next_seq() {
     a.pending.cancel();
     a.pending_move = 0;
     a.picked = None;
+    a.picks.clear();
     a.seq += 1;
     LATEST.store(a.seq, Ordering::Relaxed);
 }
@@ -2269,7 +2288,9 @@ fn act(act: Act) {
         Act::RunAs if a.items.get(i).is_some_and(runnable) => run_as_admin(i),
         Act::RunAs => open(i, false),
         Act::Nth(n) => quick_launch(n),
+        Act::Copy if several() => copy_paths(),
         Act::Copy => copy_path(i),
+        Act::Delete if several() => delete_picks(),
         Act::Delete => delete_selected(),
         Act::Usage => usage_of_selection(),
         Act::Menu => context_menu(i, None),
@@ -2310,6 +2331,8 @@ fn on_results(mut ans: Box<Answer>) {
     a.copied = None;
     a.top = 0.0;
     a.sel = 0;
+    a.picks.clear();
+    a.sel_by_hand = a.picked.is_some() || a.pending_move != 0;
     a.snap_list = true;
     unhover_rows();
     if let Some((dir, total)) = a.usage.clone() {
@@ -2624,9 +2647,74 @@ fn move_sel(d: isize) {
         return;
     }
     a.sel = a.sel.saturating_add_signed(d).min(a.items.len() - 1);
+    a.picks.clear();
+    a.sel_by_hand = true;
     ensure_visible();
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
     request_preview();
+}
+
+/// Can this result be chosen together with others? Files and folders only.
+fn groupable(it: &Item) -> bool {
+    !it.history && !it.app && it.program.is_none() && !it.calc && it.setting.is_none() && !it.leftover
+}
+
+/// Several results are chosen, and what is asked is asked of them all.
+fn several() -> bool {
+    let a = app();
+    a.picks.has(a.sel)
+}
+
+/// The paths of the results chosen together.
+fn picked_paths() -> Vec<String> {
+    let a = app();
+    a.picks.rows().filter_map(|i| a.items.get(i)).map(|it| it.path.clone()).collect()
+}
+
+/// Shift with an arrow: move the selected row, choosing every one passed.
+fn extend_sel(d: isize) {
+    let a = app();
+    let fit = |i: usize| a.items.get(i).is_some_and(groupable);
+    if stale() || !fit(a.sel) {
+        return move_sel(d);
+    }
+    extend_to(qasd::picks::step(a.sel, d, a.items.len(), fit));
+}
+
+/// Choose every file and folder from where the choice began to row `to`.
+fn extend_to(to: usize) {
+    let a = app();
+    a.picks.range(a.sel, to, |i| a.items.get(i).is_some_and(groupable));
+    a.sel = to;
+    a.sel_by_hand = true;
+    ensure_visible();
+    unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    request_preview();
+}
+
+/// A click on row `i`: with Ctrl it is chosen beside the others (or no longer), with Shift all
+/// the rows up to it are, and alone, or on what isn't a file, it is the only one selected.
+fn click_select(i: usize, ctrl: bool, shift: bool) {
+    let a = app();
+    let fit = |i: usize| a.items.get(i).is_some_and(groupable);
+    if stale() || !(ctrl || shift) {
+        select(i);
+    } else if !fit(i) {
+        // (among several it can't join them, and must not end the choice either)
+        if !several() {
+            select(i);
+        }
+    } else if shift {
+        extend_to(i);
+    } else if !a.sel_by_hand || !fit(a.sel) {
+        // The first row is selected in every new list: it isn't one they chose.
+        select(i);
+    } else {
+        a.sel = a.picks.toggle(i, a.sel);
+        ensure_visible();
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+        request_preview();
+    }
 }
 
 /// Open `path` (or show it in its folder) from a thread of its own, so a slow program can't
@@ -2768,6 +2856,24 @@ fn copy_path(i: usize) {
     }
 }
 
+/// Copy the paths of the results chosen together, one on each line.
+fn copy_paths() {
+    let a = app();
+    let paths = picked_paths();
+    history::remember(&a.query);
+    let text = paths.join("\r\n");
+    if copy_text(a.hwnd, &text) {
+        a.status = match paths.len() {
+            2 => "نُسخ مساران".into(),
+            n => format!("نُسخت {}", counted(n as u64, "مسارات", "مساراً", "مسار")),
+        };
+        a.copied = Some((Instant::now(), text, false));
+        unsafe { SetTimer(a.hwnd, TIMER_COPIED, COPIED_MS as u32 + COPIED_STAY_MS, None) };
+        anim_start();
+        unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    }
+}
+
 /// Can this result be started elevated? Apps, and executables/scripts (or
 /// shortcuts to them), yes; files and Settings pages, no.
 fn runnable(it: &Item) -> bool {
@@ -2809,6 +2915,7 @@ fn quick_launch(n: usize) {
     let a = app();
     let Some(i) = n.checked_sub(1).filter(|&i| i < a.items.len()) else { return };
     a.sel = i;
+    a.picks.clear();
     ensure_visible();
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
     if a.items[i].history {
@@ -2905,6 +3012,13 @@ fn key(vk: u32, repeat: bool) -> bool {
         k if ctrl && k == b'M' as u16 && a.usage.is_some() => toggle_map(),
         VK_RETURN if ctrl && shift => act(Act::RunAs),
         VK_RETURN => act(Act::Open { reveal: ctrl }),
+        // With Shift, the rows passed are chosen together.
+        VK_DOWN if shift => extend_sel(1),
+        VK_UP if shift => extend_sel(-1),
+        VK_NEXT if shift => extend_sel(max_rows() as isize),
+        VK_PRIOR if shift => extend_sel(-(max_rows() as isize)),
+        VK_HOME if shift && a.query.is_empty() => extend_sel(isize::MIN),
+        VK_END if shift && a.query.is_empty() => extend_sel(isize::MAX),
         VK_DOWN => move_sel(1),
         VK_UP => move_sel(-1),
         VK_NEXT => move_sel(max_rows() as isize),
@@ -3378,6 +3492,14 @@ fn paint() {
             let dx = side as f32 * (1.0 - eased(t0, LIST_MS)) * scale(28) as f32;
             SetViewportOrgEx(dc, dx.round() as i32, 0, std::ptr::null_mut());
         }
+        let many = several();
+        if many {
+            // The others chosen with the selected row, each on its own fill.
+            for i in a.picks.rows().filter(|&i| i != a.sel && i >= first && i <= first + rows) {
+                let ry = y + (i - first) as i32 * rh;
+                round_fill(dc, &RECT { left: scale(8), top: ry, right: lw - scale(8), bottom: ry + rh }, t.sel, scale(R));
+            }
+        }
         if !a.items.is_empty() {
             let sy = list_top + ((a.sel_glide.now(SEL_MS) - top_f) * rh as f32).round() as i32;
             let row = RECT { left: scale(8), top: sy, right: lw - scale(8), bottom: sy + rh };
@@ -3398,7 +3520,7 @@ fn paint() {
         for i in first..(first + rows + 1).min(a.items.len()) {
             let ry = y + (i - first) as i32 * rh + if a.gone_row.as_ref().is_some_and(|(_, g, _)| i >= *g) { (gap * rh as f32) as i32 } else { 0 };
             let glow = lit(Lit::Row(i));
-            if i != a.sel && glow > 0.0 {
+            if i != a.sel && glow > 0.0 && !(many && a.picks.has(i)) {
                 round_fill(dc, &RECT { left: scale(8), top: ry, right: lw - scale(8), bottom: ry + rh }, mix(t.bg, t.hover, glow), scale(R));
             }
             draw_row(dc, &t, &a.items[i], ry, lw);
@@ -3439,7 +3561,9 @@ fn paint() {
             SelectObject(dc, a.fonts.ui);
             SetTextColor(dc, t.sub);
             let mut fr = RECT { left: scale(16), top: fy, right: cw - scale(16), bottom: ch };
-            draw_text(dc, &a.status, &mut fr, DT_RIGHT | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
+            // (just copied: that is said first)
+            let status = if many && a.copied.is_none() { picks_status() } else { a.status.clone() };
+            draw_text(dc, &status, &mut fr, DT_RIGHT | DT_VCENTER | DT_RTLREADING | DT_END_ELLIPSIS);
             // Disk usage: only the keys that do something here (a drive can't be deleted, and nothing is above them all).
             let root = a.usage.as_ref().is_some_and(|(dir, _)| dir == "/");
             let picked = a.items.get(a.sel);
@@ -3453,7 +3577,11 @@ fn paint() {
             .into_iter()
             .filter_map(|(on, key, what)| on.then_some((key, what)))
             .collect();
-            let hints: &[(&str, &str)] = if a.usage.is_some() {
+            let hints: &[(&str, &str)] = if many && root {
+                &[("Ctrl+C", "نسخ المسارات")]
+            } else if many {
+                &[("Ctrl+C", "نسخ المسارات"), ("Delete", "إلى السلة"), ("", "اسحبها معاً إلى أي برنامج")]
+            } else if a.usage.is_some() {
                 &in_usage
             } else if a.items.get(a.sel).is_some_and(|it| it.calc) {
                 &[("Enter", "نسخ الناتج"), ("Ctrl+1..9", "تشغيل سريع")]
@@ -3474,7 +3602,7 @@ fn paint() {
             } else {
                 &[]
             };
-            let status_w = text_w(dc, a.fonts.ui, &a.status);
+            let status_w = text_w(dc, a.fonts.ui, &status);
             draw_keys(dc, hints, scale(16), cw - scale(16) - status_w - scale(24), fy, ch, &t);
         }
 
@@ -3581,10 +3709,11 @@ fn draw_row(dc: HDC, t: &Theme, it: &Item, y: i32, lw: i32) {
     let mut right = lw - scale(20);
     let mut icon = RECT { left: scale(22), top: y, right: scale(50), bottom: y + rh };
     // Just copied: a check comes over its icon.
-    let mark = a.copied.as_ref().filter(|(_, p, _)| *p == it.path && !it.history).map_or(0.0, |&(t0, _, leaving)| {
-        let e = eased(t0, COPIED_MS);
-        if leaving { 1.0 - e } else { e }
-    });
+    let mark =
+        a.copied.as_ref().filter(|(_, p, _)| (*p == it.path || p.lines().any(|p| p == it.path)) && !it.history).map_or(0.0, |&(t0, _, leaving)| {
+            let e = eased(t0, COPIED_MS);
+            if leaving { 1.0 - e } else { e }
+        });
     unsafe {
         let glyph = if it.history {
             "\u{E81C}"
@@ -4024,7 +4153,8 @@ fn paint_map(dc: HDC, t: &Theme) {
             }
         }
         let picked = tiles.iter().find(|x| on(x));
-        if let Some(x) = picked.filter(|_| still) {
+        let others = tiles.iter().filter(|x| several() && x.rest == 0 && x.item != a.sel && a.picks.has(x.item));
+        for x in picked.into_iter().chain(others).filter(|_| still) {
             let r = RECT {
                 left: x.r[0].round() as i32 + 1,
                 top: x.r[1].round() as i32 + 1,
@@ -4098,6 +4228,8 @@ fn item_at(x: i32, y: i32) -> Option<usize> {
 fn select(i: usize) {
     let a = app();
     a.sel = i;
+    a.picks.clear();
+    a.sel_by_hand = true;
     if stale() {
         a.picked = a.items.get(i).map(|it| it.path.clone());
         a.pending_move = 0;
@@ -4483,6 +4615,62 @@ mod shell_menu {
         }
     }
 
+    /// Drag several paths out together, from whatever folders they are in. None: the shell
+    /// didn't find one of them, or won't carry them together.
+    pub fn drag_all(paths: &[String], hwnd: *mut core::ffi::c_void) -> Option<bool> {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource};
+        let data = data_object_all(paths)?;
+        unsafe {
+            windows::Win32::UI::Shell::SHDoDragDrop(WHWND(hwnd), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
+                .ok()
+                .map(|e| e.0 != 0)
+        }
+    }
+
+    fn data_object_all(paths: &[String]) -> Option<windows::Win32::System::Com::IDataObject> {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+        use windows::Win32::UI::Shell::{BHID_DataObject, SHCreateShellItemArrayFromIDLists};
+        let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            if unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) }.is_ok() {
+                pidls.push(pidl);
+            }
+        }
+        let data = if pidls.len() == paths.len() {
+            unsafe { SHCreateShellItemArrayFromIDLists(&pidls).and_then(|all| all.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)) }.ok()
+        } else {
+            None
+        };
+        pidls.iter().for_each(|p| unsafe { ILFree(Some(*p)) });
+        let data = data?;
+        // Most programs take files as a plain list of paths (CF_HDROP): give it if the shell's own object doesn't.
+        let files = FORMATETC { cfFormat: 15, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        unsafe {
+            if data.QueryGetData(&files).is_err() {
+                let bytes = super::file_list(paths);
+                let h = super::GlobalAlloc(super::GMEM_MOVEABLE, bytes.len());
+                if h.is_null() {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), super::GlobalLock(h) as *mut u8, bytes.len());
+                super::GlobalUnlock(h);
+                let medium = STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: windows::Win32::Foundation::HGLOBAL(h) },
+                    pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                };
+                // (taken, the memory is the object's)
+                if data.SetData(&files, &medium, true).is_err() {
+                    windows_sys::Win32::Foundation::GlobalFree(h);
+                    return None;
+                }
+            }
+        }
+        Some(data)
+    }
+
     /// Hand a menu message to the shell's menu while it is up (owner-drawn
     /// items, submenus filled on demand). Some(result) when it took it.
     pub fn message(msg: u32, wp: usize, lp: isize) -> Option<isize> {
@@ -4499,6 +4687,35 @@ mod shell_menu {
                 Some(0)
             }
         })
+    }
+}
+
+/// A list of files as programs take them from a drag (CF_HDROP): a DROPFILES, then each path
+/// ending in a zero, and a last zero.
+fn file_list(paths: &[String]) -> Vec<u8> {
+    // pFiles (where the names start), pt.x, pt.y, fNC, fWide
+    let head = [20u32, 0, 0, 0, 1];
+    let names = paths.iter().flat_map(|p| p.encode_utf16().chain([0])).chain([0]);
+    head.iter().flat_map(|n| n.to_le_bytes()).chain(names.flat_map(|c| c.to_le_bytes())).collect()
+}
+
+/// Drag the results chosen together. (What is inside a chosen folder goes in it.)
+fn start_drag_all() {
+    let a = app();
+    let all = picked_paths();
+    let paths: Vec<String> = qasd::picks::outermost(&all).into_iter().map(|i| all[i].clone()).collect();
+    let modal = Modal::new();
+    let took = shell_menu::drag_all(&paths, a.hwnd);
+    drop(modal);
+    match took {
+        Some(true) => {
+            history::remember(&a.query);
+            hide();
+        }
+        Some(false) => {}
+        None => {
+            ask("تعذّر سحبها معاً\n\nقد يكون أحدها نُقل أو حُذف. أعد البحث ثم اخترها من جديد.", MB_OK | MB_ICONINFORMATION);
+        }
     }
 }
 
@@ -4525,6 +4742,16 @@ const CMD_COPY_PATH: u32 = 2;
 const CMD_USAGE: u32 = 3;
 const CMD_DELETE: u32 = 4;
 const CMD_RUNAS: u32 = 5;
+
+/// What moving several results to the Recycle Bin did, for the window.
+struct DeletedAll {
+    /// How many of those asked for went.
+    went: usize,
+    /// The paths no longer there (with what was inside a chosen folder).
+    gone: Vec<String>,
+    /// What stayed, and why.
+    stayed: Vec<(String, String)>,
+}
 
 /// What a deletion did, for the window.
 struct Deleted {
@@ -5890,6 +6117,129 @@ fn delete_item(i: usize) {
     });
 }
 
+/// "نقل 3 عناصر", "نقل عنصرين": Arabic counted nouns, as what is acted on.
+fn of_items_ar(n: usize) -> String {
+    if n == 2 { "عنصرين".into() } else { items_ar(n) }
+}
+
+/// At most `max` of `lines`, and how many more there are.
+fn some_of(lines: Vec<String>, max: usize) -> String {
+    let more = lines.len().saturating_sub(max);
+    let mut out = lines.into_iter().take(max).collect::<Vec<_>>();
+    if more > 0 {
+        out.push(format!("… و{more} غيرها"));
+    }
+    out.join("\n")
+}
+
+fn whys(list: &[(String, String)]) -> Vec<String> {
+    list.iter().map(|(what, why)| format!("{what}: {why}")).collect()
+}
+
+/// What each of `items` (path, name) is called in a list: its name, or its whole path if another has the same name.
+fn told_apart(items: &[(&str, &str)]) -> Vec<String> {
+    let same = |name: &str| items.iter().filter(|(_, n)| n.eq_ignore_ascii_case(name)).count() > 1;
+    items.iter().map(|(path, name)| if same(name) { ltr(path) } else { format!("«{name}»") }).collect()
+}
+
+/// The question before several results go to the Recycle Bin: how many, their size, which ones,
+/// and what will stay (which, why).
+fn delete_question(names: &[String], bytes: Option<u64>, left: &[(String, String)]) -> String {
+    let size = bytes.map_or_else(|| "غير معروف".to_string(), |n| ltr(&human_size(n)));
+    let list = some_of(names.to_vec(), 6);
+    let mut text =
+        format!("نقل {} إلى سلة المحذوفات؟\n\n{list}\n\nالحجم: {size}\nالوجهة: سلة المحذوفات (يمكن الاسترجاع منها)", of_items_ar(names.len()));
+    if !left.is_empty() {
+        text += &format!("\n\nلن يُنقل:\n{}", some_of(whys(left), 4));
+    }
+    text
+}
+
+/// Move the results chosen together to the Recycle Bin, after one question that says how many,
+/// how big, and what stays: nothing among several is ever deleted for good.
+fn delete_picks() {
+    use qasd::clean::Way;
+    let a = app();
+    let chosen: Vec<&Item> = a.picks.rows().filter_map(|i| a.items.get(i)).collect();
+    let all = picked_paths();
+    let called = told_apart(&chosen.iter().map(|it| (it.path.as_str(), it.name.as_str())).collect::<Vec<_>>());
+    let (mut go, mut left) = (Vec::new(), Vec::new());
+    for i in qasd::picks::outermost(&all) {
+        let (path, name, size) = (all[i].clone(), called[i].clone(), chosen[i].size);
+        let why = match qasd::clean::check(&path) {
+            Ok(Way::Recycle) if !qasd::clean::has_bin(&path) => "لا سلة محذوفات في قرصه".to_string(),
+            Ok(Way::Recycle) => {
+                go.push((path, name, size));
+                continue;
+            }
+            Ok(Way::Link) => "رابط، احذفه وحده".to_string(),
+            Ok(_) => "كاش يُحذف نهائياً لا إلى السلة، احذفه وحده".to_string(),
+            Err(why) => why,
+        };
+        left.push((name, why));
+    }
+    if go.is_empty() {
+        let why = some_of(whys(&left), 6);
+        ask(&format!("لا يمكن نقلها إلى سلة المحذوفات\n\n{why}"), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    let names: Vec<String> = go.iter().map(|g| g.1.clone()).collect();
+    let bytes = go.iter().map(|g| g.2).sum::<Option<u64>>();
+    if ask(&delete_question(&names, bytes, &left), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+        return;
+    }
+    a.picks.clear();
+    a.copied = None;
+    a.status = "جارٍ النقل إلى سلة المحذوفات…".into();
+    unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
+    let hw = a.hwnd as usize;
+    std::thread::spawn(move || {
+        let paths: Vec<String> = go.into_iter().map(|g| g.0).collect();
+        let done = qasd::clean::recycle_all(&paths);
+        let went = done.iter().filter(|r| r.is_ok()).count();
+        let stayed = names.into_iter().zip(done).filter_map(|(n, r)| Some((n, r.err()?))).collect();
+        // (what was inside a folder that went is gone with it)
+        let gone = all.iter().filter(|p| std::fs::symlink_metadata(p).is_err()).cloned().collect();
+        let p = Box::into_raw(Box::new(DeletedAll { went, gone, stayed }));
+        if unsafe { PostMessageW(hw as HWND, WM_DELETED_ALL, 0, p as isize) } == 0 {
+            drop(unsafe { Box::from_raw(p) });
+        }
+    });
+}
+
+fn on_deleted_all(d: Box<DeletedAll>) {
+    let a = app();
+    a.status = match (d.went, d.stayed.len()) {
+        (0, _) => "لم يُنقل شيء إلى سلة المحذوفات".into(),
+        (n, 0) => format!("نُقل إلى سلة المحذوفات: {}", items_ar(n)),
+        (n, m) => format!("نُقل إلى سلة المحذوفات: {}، وبقي {m}", items_ar(n)),
+    };
+    let map_before = if pane() == Pane::Map { map_tiles() } else { Vec::new() };
+    let before = a.items.len();
+    for p in &d.gone {
+        if let Some(i) = a.items.iter().position(|it| it.path == *p) {
+            a.items.remove(i);
+            a.picks.removed(i);
+            a.sel -= (a.sel > i) as usize;
+        }
+    }
+    if a.items.len() != before {
+        a.gone_row = None;
+        a.sel = a.sel.min(a.items.len().saturating_sub(1));
+        a.sel_by_hand = false;
+        a.snap_list = true;
+        unhover_rows();
+        ensure_visible();
+        usage_changed(map_before);
+    }
+    layout();
+    request_preview();
+    if !d.stayed.is_empty() {
+        let list = some_of(whys(&d.stayed), 8);
+        ask(&format!("{}\n\nبقي في مكانه:\n{list}", a.status), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
 /// A program that was removed, for the window.
 struct Uninstalled {
     name: String,
@@ -6058,6 +6408,24 @@ fn show_leftovers(name: &str) {
     request_preview();
 }
 
+/// The rows of disk usage changed: its total, and the bars and the map moving from `map_before`.
+fn usage_changed(map_before: Vec<Tile>) {
+    let a = app();
+    if let Some((_, total)) = a.usage.as_mut() {
+        let new_total: u64 = a.items.iter().filter_map(|it| it.size).sum();
+        *total = new_total;
+        // The bars and the map move to the new parts from where they are.
+        let grow = a.bars_anim.map_or(1.0, |t0| eased(t0, BARS_MS));
+        for it in &mut a.items {
+            it.share_from += (it.share - it.share_from) * grow;
+            it.share = if new_total > 0 { it.size.unwrap_or(0) as f32 / new_total as f32 } else { 0.0 };
+        }
+        a.bars_anim = Some(Instant::now());
+        a.map_anim = Some(MapAnim { t0: Instant::now(), step: MapStep::Shift, old: map_before });
+        anim_start();
+    }
+}
+
 fn on_deleted(d: Box<Deleted>) {
     use qasd::clean::Way;
     let a = app();
@@ -6078,6 +6446,8 @@ fn on_deleted(d: Box<Deleted>) {
             // It fades, and the rows below close the gap; the list never ends on an empty row.
             a.gone_row = Some((Instant::now(), i, a.items.remove(i)));
             unhover_rows();
+            a.picks.removed(i);
+            a.sel_by_hand = false;
             a.sel = if a.sel > i { a.sel - 1 } else { a.sel }.min(a.items.len().saturating_sub(1));
             ensure_visible();
             anim_start();
@@ -6085,19 +6455,7 @@ fn on_deleted(d: Box<Deleted>) {
     } else if let Some(it) = a.items.iter_mut().find(|it| it.path == d.path) {
         it.size = it.size.map(|n| n.saturating_sub(r.bytes));
     }
-    if let Some((_, total)) = a.usage.as_mut() {
-        let new_total: u64 = a.items.iter().filter_map(|it| it.size).sum();
-        *total = new_total;
-        // The bars and the map move to the new parts from where they are.
-        let grow = a.bars_anim.map_or(1.0, |t0| eased(t0, BARS_MS));
-        for it in &mut a.items {
-            it.share_from += (it.share - it.share_from) * grow;
-            it.share = if new_total > 0 { it.size.unwrap_or(0) as f32 / new_total as f32 } else { 0.0 };
-        }
-        a.bars_anim = Some(Instant::now());
-        a.map_anim = Some(MapAnim { t0: Instant::now(), step: MapStep::Shift, old: map_before });
-        anim_start();
-    }
+    usage_changed(map_before);
     layout();
     request_preview();
     if !r.skipped.is_empty() {
@@ -6122,6 +6480,34 @@ fn on_deleted(d: Box<Deleted>) {
     }
 }
 
+/// Where a menu opened from the keyboard goes: under row `i`.
+fn under_row(i: usize) -> POINT {
+    let a = app();
+    let row = (i as f32 + 1.0 - a.top).clamp(1.0, max_rows() as f32);
+    let mut p = POINT { x: scale(62), y: head() + scale(PAD) / 2 + (row * scale(row_h()) as f32) as i32 - scale(8) };
+    unsafe { ClientToScreen(a.hwnd, &mut p) };
+    p
+}
+
+/// The right-click menu for the results chosen together.
+fn picks_menu(pt: POINT) {
+    let a = app();
+    let cmd = unsafe {
+        let m = CreatePopupMenu();
+        let (copy, del) = (w("نسخ المسارات\tCtrl+C"), w("نقل إلى سلة المحذوفات…\tDelete"));
+        AppendMenuW(m, MF_STRING, CMD_COPY_PATH as usize, copy.as_ptr());
+        AppendMenuW(m, MF_STRING, CMD_DELETE as usize, del.as_ptr());
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LAYOUTRTL, pt.x, pt.y, 0, a.hwnd, std::ptr::null()) as u32;
+        DestroyMenu(m);
+        cmd
+    };
+    match cmd {
+        CMD_COPY_PATH => copy_paths(),
+        CMD_DELETE => delete_picks(),
+        _ => {}
+    }
+}
+
 /// The right-click menu for result `i`: ours on top (open its location,
 /// copy its path), then the shell's own, as in Explorer. At the
 /// mouse, or under the row when opened from the keyboard.
@@ -6130,6 +6516,11 @@ fn context_menu(i: usize, at: Option<POINT>) {
     let Some(it) = a.items.get(i).filter(|it| !it.history && !it.leftover) else { return };
     // (it holds back new results until the menu's choice is done, so `i` stays this row)
     let _modal = Modal::new();
+    if several() && a.picks.has(i) {
+        return picks_menu(at.unwrap_or_else(|| under_row(i)));
+    }
+    a.picks.clear();
+    a.sel_by_hand = true;
     let path = it.path.clone();
     let program = it.program.is_some();
     let calc = it.calc;
@@ -6139,12 +6530,7 @@ fn context_menu(i: usize, at: Option<POINT>) {
     let elevated = runnable(it);
     a.sel = i;
     unsafe { InvalidateRect(a.hwnd, std::ptr::null(), 0) };
-    let pt = at.unwrap_or_else(|| {
-        let row = (i as f32 + 1.0 - a.top).clamp(1.0, max_rows() as f32);
-        let mut p = POINT { x: scale(62), y: head() + scale(PAD) / 2 + (row * scale(row_h()) as f32) as i32 - scale(8) };
-        unsafe { ClientToScreen(a.hwnd, &mut p) };
-        p
-    });
+    let pt = at.unwrap_or_else(|| under_row(i));
     // The calculator and Settings rows have one action each, not a file menu.
     if calc || setting {
         unsafe {
@@ -6271,7 +6657,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             a.edit_brush as LRESULT
         }
-        WM_RESULTS | WM_DELETED | WM_UNINSTALLED if a.menu_up => {
+        WM_RESULTS | WM_DELETED | WM_DELETED_ALL | WM_UNINSTALLED if a.menu_up => {
             a.held.push((msg, lp));
             0
         }
@@ -6295,6 +6681,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 && !stale()
                 && a.sel == 0
                 && a.top == 0.0
+                && !several()
             {
                 search();
             }
@@ -6427,12 +6814,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     apply_history(i);
                 } else {
                     a.pressed = a.items[i].path.clone();
-                    select(i);
+                    let (ctrl, shift) = unsafe { (GetKeyState(VK_CONTROL as i32) < 0, GetKeyState(VK_SHIFT as i32) < 0) };
+                    // On one of several, it may be the start of dragging them all: the click counts once it isn't.
+                    let one_of_them = several() && a.picks.has(i) && !shift;
+                    if !one_of_them {
+                        click_select(i, ctrl, shift);
+                    }
                     // Held and moved past the drag distance: drag the file out.
                     let mut p = POINT { x, y };
                     unsafe { ClientToScreen(hwnd, &mut p) };
                     if unsafe { DragDetect(hwnd, p) } != 0 {
-                        start_drag(i);
+                        if several() && a.picks.has(i) {
+                            start_drag_all();
+                        } else {
+                            start_drag(i);
+                        }
+                    } else if one_of_them && a.items.get(i).is_some_and(|it| it.path == a.pressed) {
+                        click_select(i, ctrl, false);
                     }
                 }
             } else {
@@ -6464,6 +6862,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DELETED => {
             on_deleted(unsafe { Box::from_raw(lp as *mut Deleted) });
+            0
+        }
+        WM_DELETED_ALL => {
+            on_deleted_all(unsafe { Box::from_raw(lp as *mut DeletedAll) });
             0
         }
         WM_SPACE => {
@@ -6675,6 +7077,8 @@ fn main() {
         edit_brush: std::ptr::null_mut(),
         items: Vec::new(),
         sel: 0,
+        picks: Picks::default(),
+        sel_by_hand: false,
         top: 0.0,
         pending: Pending::default(),
         pending_move: 0,
@@ -7031,5 +7435,28 @@ mod tests {
     fn only_duplicate_searches_are_slow() {
         assert!(slow("DUPE: in:x") && slow("photo dupes:all"));
         assert!(!slow("dupe") && !slow("size:>1gb report"));
+    }
+
+    #[test]
+    fn a_drag_carries_a_list_of_files() {
+        let b = file_list(&["C:\\أ".to_string(), "D:\\b".to_string()]);
+        assert_eq!(b[..4], 20u32.to_le_bytes(), "the names start after the head");
+        assert_eq!(b[16..20], 1u32.to_le_bytes(), "wide");
+        let names: Vec<u16> = b[20..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&names).unwrap(), "C:\\أ\0D:\\b\0\0");
+    }
+
+    #[test]
+    fn several_are_asked_about_with_their_count_and_what_stays() {
+        let names: Vec<String> = (1..=8).map(|n| format!("«{n}.txt»")).collect();
+        let q = delete_question(&names, Some(2048), &[("«Temp»".into(), "كاش".into())]);
+        assert!(q.starts_with("نقل 8 عناصر إلى سلة المحذوفات؟\n\n«1.txt»\n"), "{q}");
+        assert!(q.contains("«6.txt»\n… و2 غيرها\n") && !q.contains("«7.txt»"), "{q}");
+        assert!(q.ends_with("لن يُنقل:\n«Temp»: كاش"), "{q}");
+        assert!(delete_question(&names[..2], None, &[]).starts_with("نقل عنصرين إلى سلة المحذوفات؟"));
+        assert_eq!(
+            told_apart(&[(r"C:\a\x.txt", "x.txt"), (r"D:\X.txt", "X.txt"), (r"C:\y", "y")]),
+            [ltr(r"C:\a\x.txt"), ltr(r"D:\X.txt"), "«y»".into()]
+        );
     }
 }

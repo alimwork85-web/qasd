@@ -222,6 +222,138 @@ pub fn recycle(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Does the drive `path` is on keep what is deleted? USB sticks and memory cards have no Recycle Bin.
+pub fn has_bin(path: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let root: Vec<u16> = path.chars().take(2).collect::<String>().encode_utf16().chain([b'\\' as u16, 0]).collect();
+    unsafe { GetDriveTypeW(root.as_ptr()) == 3 } // DRIVE_FIXED
+}
+
+/// Several paths to the Recycle Bin, one after the other: for each, what kept it from going.
+/// One that Windows can't put in the bin (too large for it, or the bin is off) stays where it
+/// is: it is never deleted for good.
+pub fn recycle_all(paths: &[String]) -> Vec<Result<(), String>> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let done = paths.iter().map(|p| bin_only::recycle(p)).collect();
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    done
+}
+
+mod bin_only {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use windows::Win32::Foundation::E_ABORT;
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    use windows::Win32::UI::Shell::*;
+    use windows::core::{HRESULT, PCWSTR, Result as WResult, implement};
+
+    /// Windows says before each deletion whether the item goes to the bin: if not, stop it.
+    #[implement(IFileOperationProgressSink)]
+    struct BinOnly {
+        refused: Rc<Cell<bool>>,
+    }
+
+    impl IFileOperationProgressSink_Impl for BinOnly_Impl {
+        fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> WResult<()> {
+            if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+                self.refused.set(true);
+                return Err(E_ABORT.into());
+            }
+            Ok(())
+        }
+        fn PostDeleteItem(&self, _: u32, _: Option<&IShellItem>, _: HRESULT, _: Option<&IShellItem>) -> WResult<()> {
+            Ok(())
+        }
+        fn StartOperations(&self) -> WResult<()> {
+            Ok(())
+        }
+        fn FinishOperations(&self, _: HRESULT) -> WResult<()> {
+            Ok(())
+        }
+        fn PreRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> WResult<()> {
+            Ok(())
+        }
+        fn PostRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> WResult<()> {
+            Ok(())
+        }
+        fn PreMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> WResult<()> {
+            Ok(())
+        }
+        fn PostMoveItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> WResult<()> {
+            Ok(())
+        }
+        fn PreCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> WResult<()> {
+            Ok(())
+        }
+        fn PostCopyItem(
+            &self,
+            _: u32,
+            _: Option<&IShellItem>,
+            _: Option<&IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Option<&IShellItem>,
+        ) -> WResult<()> {
+            Ok(())
+        }
+        fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> WResult<()> {
+            Ok(())
+        }
+        fn PostNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Option<&IShellItem>) -> WResult<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, _: u32, _: u32) -> WResult<()> {
+            Ok(())
+        }
+        fn ResetTimer(&self) -> WResult<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> WResult<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> WResult<()> {
+            Ok(())
+        }
+    }
+
+    pub fn recycle(path: &str) -> Result<(), String> {
+        let refused = Rc::new(Cell::new(false));
+        let r = run(path, refused.clone());
+        if refused.get() {
+            return Err("لا تتسع له سلة المحذوفات أو أنها معطلة".into());
+        }
+        match r {
+            Ok(true) if std::fs::symlink_metadata(path).is_err() => Ok(()),
+            _ => Err("قد يكون مفتوحاً الآن أو بلا صلاحية".into()),
+        }
+    }
+
+    /// Whether it ran to its end.
+    fn run(path: &str, refused: Rc<Cell<bool>>) -> WResult<bool> {
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let sink: IFileOperationProgressSink = BinOnly { refused }.into();
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NO_UI | FOFX_RECYCLEONDELETE)?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
+            op.DeleteItem(&item, &sink)?;
+            op.PerformOperations()?;
+            Ok(!op.GetAnyOperationsAborted()?.as_bool())
+        }
+    }
+}
+
 /// Remove a folder's contents (and the folder, unless `keep`) for good,
 /// file by file: what can't go (in use) is skipped and listed. Links are
 /// removed as links, never followed.
@@ -366,6 +498,13 @@ mod tests {
         remove_tree(&victim, false, &mut r);
         assert!(r.skipped.is_empty() && !victim.exists());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn what_is_not_there_does_not_go_to_the_bin() {
+        let gone = std::env::temp_dir().join(format!("qasd-no-such-file-{}", std::process::id())).to_string_lossy().into_owned();
+        assert!(recycle_all(&[gone]).iter().all(|r| r.is_err()));
+        assert!(has_bin(&std::env::var("SystemRoot").unwrap()) && !has_bin(r"\\server\share\x"));
     }
 
     /// The real check: short names are expanded before the guard looks.

@@ -80,6 +80,7 @@ Press **Alt+Q** anywhere. A search box opens over whatever you are doing, and re
 | Ctrl+C | Copy its path |
 | Right-click, Menu key, or Shift+F10 | Open the file's Explorer context menu (open with, send to, copy, delete, properties, shell extensions). Shift+right-click shows the extended menu. |
 | Drag a result | Drop the file into any program: mail, editor, chat, or folder |
+| Ctrl+click, Shift+click, or Shift+↑ ↓ PgUp PgDn | Choose several files and folders. Drag them together, copy their paths with Ctrl+C, or move them to the Recycle Bin with Delete (after one question). What can't go to the bin stays where it is. A plain click goes back to one. |
 | Ctrl+P | Show or hide the preview pane |
 | Ctrl+M | In disk usage: show or hide the map |
 | Home, End | First or last result, when the search box is empty (with text in it they move the cursor) |
@@ -320,6 +321,7 @@ Short version: open an issue for bugs and ideas, run `cargo fmt` and `cargo test
 - **Enter** يفتح الملف، و**Ctrl+1..Ctrl+9** يفتح النتيجة الأولى إلى التاسعة، و**Ctrl+Shift+Enter** (أو «تشغيل كمسؤول» في القائمة) يشغّل التطبيق أو الملف التنفيذي بصلاحيات المدير، و**Ctrl+Enter** يفتح مجلده، و**Ctrl+C** ينسخ مساره، و**Esc** يغلق النافذة.
 - النقر بالزر الأيمن على أي نتيجة يعرض قائمة الملف نفسها التي تظهر في المستكشف.
 - اسحب أي نتيجة وأفلتها في برنامج آخر.
+- **اختيار عدة نتائج:** انقر مع **Ctrl** لإضافة نتيجة أو إزالتها، أو مع **Shift** لاختيار كل ما بينهما (أو Shift مع السهمين). ثم اسحبها معاً، أو انسخ مساراتها بـ **Ctrl+C**، أو انقلها إلى سلة المحذوفات بـ **Delete** بعد سؤال واحد. وما لا يمكن نقله إلى السلة يبقى في مكانه. والنقر العادي يعيدك إلى نتيجة واحدة.
 - **آلة حسابية مدمجة:** اكتب عملية مثل `15% * 80` أو `٢٠٠ + ١٠٪` لنسخ الناتج فوراً بـ Enter أو Ctrl+1 (مع تجاهل التواريخ وأرقام الهاتف).
 - **إعدادات Windows:** ابحث عن 55 صفحة من إعدادات ويندوز بالعربية أو الإنجليزية أو بلغة الكيبورد الخطأ (مثل «الشاشة» أو `display`).
 - **سحب النافذة وتعدد الشاشات:** اسحب النافذة من أي مساحة فارغة لحفظ موقعها، مع خيار «إعادة للمنتصف» في القائمة، وتقييدها داخل حدود الشاشة بسلاسة عبر الشاشات.

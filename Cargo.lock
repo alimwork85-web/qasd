@@ -177,6 +177,7 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "windows",
+ "windows-core",
  "windows-sys",
 ]
 
