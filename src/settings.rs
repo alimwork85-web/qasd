@@ -243,7 +243,12 @@ pub fn find(q: &str, max: usize) -> Vec<&'static Setting> {
 }
 
 /// What a general (non-`app:`) search may show: at most `GENERAL_MAX`.
+/// None for a search in everyday words («صور أمس»): it is for files, in their
+/// own order.
 pub fn general(q: &str) -> Vec<&'static Setting> {
+    if crate::natural::read(q).is_some() {
+        return Vec::new();
+    }
     find(q, GENERAL_MAX)
 }
 
@@ -336,5 +341,8 @@ mod tests {
         // A single letter or a file filter never brings in Settings pages.
         assert!(general("d").is_empty());
         assert!(general("ext:rs").is_empty());
+        // Nor does everyday Arabic; a setting's name still does.
+        assert!(general("صور أمس").is_empty() && general("ملفات اليوم").is_empty());
+        assert!(!general("الشبكة").is_empty());
     }
 }

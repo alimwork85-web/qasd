@@ -23,9 +23,9 @@ const MAX_FILES: usize = 400_000;
 pub const MAX_GROUPS: usize = 200;
 /// Folders whose files the user does not manage: a "copy" there belongs to
 /// a package or a tool, and removing it breaks that.
-const SKIP: &[&[u8]] = &[b"node_modules", b"$recycle.bin", b"system volume information", b"__pycache__", b".git", b"appdata"];
+pub(crate) const SKIP: &[&[u8]] = &[b"node_modules", b"$recycle.bin", b"system volume information", b"__pycache__", b".git", b"appdata"];
 /// The same for these right under a drive's root.
-const SKIP_TOP: &[&[u8]] = &[b"windows", b"program files", b"program files (x86)", b"programdata"];
+pub(crate) const SKIP_TOP: &[&[u8]] = &[b"windows", b"program files", b"program files (x86)", b"programdata"];
 
 pub struct Cand {
     pub path: Vec<u8>,
@@ -37,7 +37,7 @@ pub struct Cand {
 /// Files `q` names (its words and filters) that may have a copy: at least
 /// MIN_SIZE (unless `size:` was given), outside SKIP, sharing their size with another.
 pub fn candidates(live: &Live, q: &Query) -> Vec<Cand> {
-    let mut q = Query { dupes: false, kind: Some(KIND_FILE), limit: MAX_FILES, ..q.clone() };
+    let mut q = Query { dupes: false, kind: Some(KIND_FILE), limit: MAX_FILES, sort: None, named: None, ..q.clone() };
     if !q.size_set {
         q.size.0 = q.size.0.max(MIN_SIZE);
     }
@@ -67,7 +67,7 @@ pub fn candidates(live: &Live, q: &Query) -> Vec<Cand> {
 }
 
 /// `path` in the index's form, `/C:/x/y`.
-fn skipped(path: &[u8]) -> bool {
+pub(crate) fn skipped(path: &[u8]) -> bool {
     let top = path.split(|&b| b == b'/').nth(2).is_some_and(|t| SKIP_TOP.iter().any(|s| t.eq_ignore_ascii_case(s)));
     top || path.split(|&b| b == b'/').any(|part| SKIP.iter().any(|s| part.eq_ignore_ascii_case(s)))
 }

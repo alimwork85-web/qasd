@@ -2,6 +2,7 @@
 
 use crate::index::{BM_DOUBLE, BM_FIRST, BM_SECOND, BM_START, CLASSES, Index, ZONE, Zone, char_bit, start_bit};
 use crate::live::Live;
+use crate::natural::{self, Sort};
 use crate::walk::{FLAG_HIDDEN, KIND_DIR, KIND_FILE, KIND_LINK};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -78,6 +79,14 @@ impl Token {
             0 => 0,
             e => start_bit(self.text[0]) | if self.deep && e > 1 { start_bit(self.text[1]) } else { 0 },
         };
+    }
+
+    /// Match only as typed, the letters in a row.
+    fn exact(&mut self) {
+        if self.mode == Mode::Fuzzy {
+            self.mode = Mode::Exact;
+            self.set_typos(false);
+        }
     }
 
     #[inline(always)]
@@ -365,6 +374,11 @@ const TYPO2_MIN_LEN: usize = 8;
 /// What a typo costs, so clean matches of the same quality rank first.
 const TYPO_COST: i32 = 60;
 
+/// Put on the score of entries `Query::named` finds, and taken off that of
+/// `Query::late` ones: past any match's score.
+const NAMED: i32 = 1 << 28;
+const LATE: i32 = 1 << 24;
+
 /// How many edits a token's typo matches may take.
 fn typo_edits(text: &[u8], mode: Mode) -> u32 {
     if mode != Mode::Fuzzy {
@@ -406,6 +420,14 @@ pub struct Query {
     pub dupes: bool,
     /// Maximum duplicate groups to return (`dupe:<N>` or `dupe:all`).
     pub dupe_groups: Option<usize>,
+    /// «الأحدث» or «الأكبر»: this order, not best match first.
+    pub sort: Option<Sort>,
+    /// Entries in folders the user does not manage (`dupes::skipped`) come
+    /// after all others.
+    pub late: bool,
+    /// Some words were understood as everyday Arabic (see `natural`): the
+    /// entries with all of them in their names, which go first.
+    pub named: Option<Box<Query>>,
 }
 
 pub struct Hit {
@@ -432,7 +454,47 @@ impl Query {
     /// `src/**/*.{c,h}`) and folders (`test/`), each negated by `!`;
     /// filters are `ext: type: kind: in: size: mtime: re: path: limit:
     /// dupe:`.
+    ///
+    /// Everyday Arabic for a time, a size, a type or an order counts as
+    /// filters where `natural::read` says so.
     pub fn parse(s: &str, home: &str) -> Result<Query, String> {
+        let Some(n) = natural::read(s) else { return Query::parse_words(s, home) };
+        let mut q = Query::parse_words(&n.rest, home)?;
+        if q.name_re.is_some() {
+            // `named` needs its own.
+            return Query::parse_words(s, home);
+        }
+        let mut named = Query::parse_words(&n.filters, home)?;
+        named.name_re = Some(regex::bytes::Regex::new(&n.name).map_err(|e| e.to_string())?);
+        // Filters as typed stay: these narrow them.
+        if let Some(w) = n.when {
+            let (lo, hi) = natural::span(w, now_secs(), crate::sys::local_day, crate::sys::local_midnight);
+            q.mtime = (q.mtime.0.max(lo), q.mtime.1.min(hi));
+        }
+        if let Some((lo, hi)) = n.size {
+            q.size = (q.size.0.max(lo), q.size.1.min(hi));
+            q.size_set = true;
+        }
+        if q.kind.is_none() && q.exts.is_empty() {
+            for t in &n.types {
+                q.filter("type", t, home)?;
+            }
+            q.exts.extend(n.exts.iter().map(|e| e.as_bytes().to_vec()));
+        }
+        if q.kind.is_none() {
+            // Sizes are of files: the index has none for folders.
+            let files = n.folders == Some(false) || n.size.is_some() || n.sort == Some(Sort::Largest);
+            q.kind = if files { Some(KIND_FILE) } else { n.folders.map(|_| KIND_DIR) };
+        }
+        q.sort = n.sort;
+        // Without a name, what programs write by themselves would come first.
+        q.late = q.sort.is_some() || q.tokens.iter().all(|t| t.negate);
+        q.named = Some(Box::new(named));
+        Ok(q)
+    }
+
+    /// `parse`, every word a name or a filter.
+    pub(crate) fn parse_words(s: &str, home: &str) -> Result<Query, String> {
         let mut q = Query::parse_form(s, home)?;
         // An accented word may be stored composed (as keyboards type it) or
         // decomposed ("é" as "e" and U+0301, as HFS+ and some apps write
@@ -582,6 +644,11 @@ impl Query {
 
     /// Apply filter `k:v`; false if `k` is not a filter name.
     pub fn filter(&mut self, k: &str, v: &str, home: &str) -> Result<bool, String> {
+        if k == "re" {
+            self.named = None;
+        } else if let Some(n) = &mut self.named {
+            n.filter(k, v, home)?;
+        }
         match k {
             "ext" => self.exts.extend(v.split(',').map(|e| e.trim_start_matches('.').to_ascii_lowercase().into_bytes())),
             "type" => {
@@ -644,6 +711,31 @@ impl Query {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// What an entry sorts by, given its match `score`: that, or what `sort`
+    /// asks for; `late`: whether it is one to come after the others.
+    #[inline]
+    fn rank(&self, score: i32, size: u32, mtime: u32, now: u32, late: bool) -> i32 {
+        let v = match self.sort {
+            None => return if late { score - LATE } else { score },
+            // (A date to come is a wrong clock's: it would stay on top.)
+            Some(Sort::Newest) => {
+                if mtime > now.saturating_add(86_400) {
+                    0
+                } else {
+                    mtime.min(i32::MAX as u32)
+                }
+            }
+            // `enc_size` keeps the order, in 32 bits.
+            Some(Sort::Largest) => size >> 1,
+        };
+        if late { v as i32 + i32::MIN } else { v as i32 }
+    }
+
+    /// `rank` for a path outside the index's entries.
+    pub fn rank_path(&self, path: &[u8], score: i32, size: u64, mtime: u32) -> i32 {
+        self.rank(score, crate::index::enc_size(size), mtime, now_secs(), self.late && crate::dupes::skipped(path))
     }
 
     #[inline(always)]
@@ -1161,7 +1253,7 @@ fn split_unit(s: &str) -> (f64, String) {
     (s[..i].parse().unwrap_or(f64::NAN), s[i..].to_ascii_lowercase())
 }
 
-fn parse_size(s: &str) -> Option<u64> {
+pub(crate) fn parse_size(s: &str) -> Option<u64> {
     let (n, u) = split_unit(s);
     let m = match u.as_str() {
         "" | "b" => 1.0,
@@ -2015,7 +2107,7 @@ pub struct Searcher<'a> {
     pub live: &'a Live,
 }
 
-impl Searcher<'_> {
+impl<'a> Searcher<'a> {
     /// Entry range to scan, from the `in:` scope.
     pub fn scope_range(&self, q: &Query) -> Option<(usize, usize)> {
         let idx = &self.live.base;
@@ -2159,9 +2251,56 @@ impl Searcher<'_> {
         self.merge_hits(q, hits)
     }
 
+    /// The top `q.limit` hits: `search_words`, after the entries named with
+    /// all the words when some were understood otherwise (`Query::named`).
+    pub fn search(&self, q: &Query) -> Vec<Hit> {
+        let Some(named) = &q.named else { return self.search_words(q) };
+        let named = Query { scope: q.scope.clone(), path_re: q.path_re.clone(), limit: q.limit, ..(**named).clone() };
+        let mut hits = self.search_spellings(&named);
+        // The nearest to just the words, the shortest, first.
+        let mut p = Vec::new();
+        for h in &mut hits {
+            let path = h.over.as_ref().unwrap_or_else(|| (self.live.base.path(h.idx as usize, &mut p), &p).1);
+            h.score = NAMED - path.iter().rev().take_while(|&&b| b != b'/').count() as i32;
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.score));
+        if q.sort.is_some() {
+            hits.iter_mut().for_each(|h| h.score = i32::MAX);
+        }
+        let first: std::collections::HashSet<_> = hits.iter().map(|h| (h.idx, h.over.clone())).collect();
+        let rest = if q.sort.is_some() { self.search_sorted(q) } else { self.search_words(q) };
+        hits.extend(rest.into_iter().filter(|h| !first.contains(&(h.idx, h.over.clone()))));
+        hits.truncate(q.limit);
+        hits
+    }
+
+    /// In another order than best first, a loose match may come before a
+    /// good one: so the words are found as typed (in any Arabic spelling), or
+    /// if no name has them, loosely and best first.
+    fn search_sorted(&self, q: &Query) -> Vec<Hit> {
+        let mut exact = Query { layout: Vec::new(), ..q.clone() };
+        exact.tokens.iter_mut().chain(exact.alt.iter_mut().flatten()).for_each(Token::exact);
+        let hits = self.search_spellings(&exact);
+        if hits.is_empty() && q.tokens.iter().any(|t| !t.negate) { self.search_words(&Query { sort: None, ..q.clone() }) } else { hits }
+    }
+
+    /// See `NameCache::late`.
+    fn late(&self) -> &'a [(u32, u32)] {
+        self.live.names_cache.late.get_or_init(|| {
+            let idx = &self.live.base;
+            let up = idx.dir_parents();
+            let named = |names: &[&[u8]]| names.iter().flat_map(|n| self.dirs_named(n, 0, idx.n as u32)).collect::<Vec<u32>>();
+            let mut dirs = named(crate::dupes::SKIP);
+            // (Under a drive, itself under the root.)
+            dirs.extend(named(crate::dupes::SKIP_TOP).into_iter().filter(|&d| up.get(d as usize) != 0 && up.get(up.get(d as usize) as usize) == 0));
+            let own = dirs.iter().map(|&d| idx.dir_entries().get(d as usize)).map(|e| (e, e + 1));
+            merge(own.chain(dirs.iter().map(|&d| (idx.dir_start(d as usize), idx.dir_end(d as usize)))).collect())
+        })
+    }
+
     /// `search_spellings`, then the words in the other keyboard layout
     /// (`Query::layout`) when those as typed find nothing well.
-    pub fn search(&self, q: &Query) -> Vec<Hit> {
+    fn search_words(&self, q: &Query) -> Vec<Hit> {
         let hits = self.search_spellings(q);
         if q.layout.is_empty() || (!hits.is_empty() && self.well_found(q, &hits)) {
             return hits;
@@ -3491,6 +3630,7 @@ impl Searcher<'_> {
                 let dir = &path[..cut];
                 if let Some(score) = q.match_path_with(path, o.kind, o.size, o.mtime, |_| *memo.entry(dir).or_insert_with(|| q.dir_match(dir))) {
                     let score = score + o.prior as i32 + rank_tweaks(name_flags(&path[cut + 1..]), o.kind, o.mtime, now);
+                    let score = if q.late { q.rank_path(path, score, o.size, o.mtime) } else { score };
                     out.push(Hit { score, idx: u32::MAX, over: Some(path.clone()) });
                 }
             }
@@ -3565,12 +3705,15 @@ struct Scan<'a> {
     /// and whether some glob needs the path too (`Glob::split`).
     ranges: Option<&'a [(u32, u32)]>,
     slow: bool,
+    /// The entries to come after the others, for `Query::late`.
+    late: Option<&'a [(u32, u32)]>,
 }
 
 impl<'a> Scan<'a> {
     fn new(q: &'a Query, live: &'a Live, names: &'a NameTable, npos: usize, need_dirs: bool, ranges: Option<&'a [(u32, u32)]>) -> Scan<'a> {
         let slow = q.globs.iter().any(|g| !g.split());
-        Scan { q, live, names, npos, need_dirs, now: now_secs(), paths: q.path_bits(), ranges, slow }
+        let late = q.late.then(|| Searcher { live }.late());
+        Scan { q, live, names, npos, need_dirs, now: now_secs(), paths: q.path_bits(), ranges, slow, late }
     }
 
     /// Score entry `i` (parent dir `p`) whose name scored `nh`, given its
@@ -3616,6 +3759,9 @@ impl<'a> Scan<'a> {
             return None;
         }
         score += idx.dir_prior()[p as usize] as i32 + rank_tweaks(nh.flags, k, mtime, self.now);
+        if let Some(late) = self.late {
+            score = q.rank(score, idx.size_raw(i), mtime, self.now, in_ranges(late, i as u32));
+        }
         let key = entry_key(score, i as u32, k & 3 == KIND_FILE);
         if key <= floor {
             return None;
@@ -3813,6 +3959,9 @@ pub struct NameCache {
     /// A location prior and the folders above it, whose own entries are
     /// about PRIOR_ENTRIES at most (see `Searcher::spread`).
     priors: std::sync::OnceLock<(i32, Vec<u32>)>,
+    /// The entries in folders the user does not manage (`dupes::skipped`),
+    /// as sorted ranges.
+    late: std::sync::OnceLock<Vec<(u32, u32)>>,
 }
 
 impl NameCache {
@@ -4243,6 +4392,160 @@ mod tests {
         assert!(arabic_forms("readme").is_empty());
         assert!(arabic_forms("أحمد أسامة إيمان سلوى").len() <= ARABIC_FORMS);
         assert!(arabic_forms("اسامه").contains(&"أسامة".to_string()));
+    }
+
+    const DAY: u32 = 86_400;
+
+    /// An index of a drive's files, given as (path below it, size, mtime).
+    fn disk(files: &[(&str, u64, u32)]) -> Live {
+        // The root, then each folder as it comes up.
+        let mut dirs: Vec<String> = vec!["".into(), "C:".into()];
+        let mut ls: Vec<Listing> = (0..2).map(|id| Listing { id, ..Default::default() }).collect();
+        let add = |l: &mut Listing, name: &str, kind: u8, size: u64, mtime: u32, child: u32| {
+            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child });
+            l.names.extend_from_slice(name.as_bytes());
+        };
+        add(&mut ls[0], "C:", KIND_DIR, 0, 0, 1);
+        for &(path, size, mtime) in files {
+            let (mut at, mut dir) = (1, "C:".to_string());
+            let mut parts: Vec<&str> = path.split('/').collect();
+            let name = parts.pop().unwrap();
+            for p in parts {
+                dir = format!("{dir}/{p}");
+                at = dirs.iter().position(|d| *d == dir).unwrap_or_else(|| {
+                    let id = dirs.len();
+                    dirs.push(dir.clone());
+                    ls.push(Listing { id: id as u32, ..Default::default() });
+                    add(&mut ls[at], p, KIND_DIR, 0, 1, id as u32);
+                    id
+                });
+            }
+            add(&mut ls[at], name, KIND_FILE, size, mtime, NONE);
+        }
+        Live::new(Index::build(ls, 0, 0, b"/C:/Users/me"))
+    }
+
+    /// The paths below the drive that `q` finds, in order.
+    fn paths(l: &Live, q: &str) -> Vec<String> {
+        let mut p = Vec::new();
+        let hits = Searcher { live: l }.search(&Query::parse(q, "/C:/Users/me").unwrap());
+        hits.iter()
+            .map(|h| match &h.over {
+                Some(o) => String::from_utf8_lossy(&o[4..]).into_owned(),
+                None => (l.base.path(h.idx as usize, &mut p), String::from_utf8_lossy(&p[4..]).into_owned()).1,
+            })
+            .collect()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    /// «صور أمس», «أكبر من 500 ميجا»: what they mean, and nothing else.
+    #[test]
+    fn everyday_arabic() {
+        let now = now_secs();
+        let (y, m, d) = crate::sys::local_day(now);
+        let today = crate::sys::local_midnight(y, m, d);
+        let l = disk(&[
+            ("d/a.jpg", 9, today - 3600),
+            ("d/b.png", 9, today - 1),
+            ("d/c.jpg", 9, now),
+            ("d/d.jpg", 9, today - 3 * DAY),
+            ("d/e.pdf", 9, today - 3600),
+            ("d/big.mkv", 700_000_000, 5),
+            ("d/mid.mkv", 400_000_000, now),
+            ("d/تقرير.docx", 9, today - 3600),
+            ("d/تقرير قديم.docx", 9, today - 90 * DAY),
+        ]);
+        assert_eq!(sorted(paths(&l, "صور أمس")), ["d/a.jpg", "d/b.png"]);
+        assert_eq!(paths(&l, "صور اليوم"), ["d/c.jpg"]);
+        assert_eq!(paths(&l, "pdf هذا الأسبوع"), ["d/e.pdf"]);
+        assert_eq!(paths(&l, "أكبر من 500 ميجا"), ["d/big.mkv"]);
+        assert_eq!(paths(&l, "فيديو اليوم أكبر من ٣٠٠ ميجا"), ["d/mid.mkv"]);
+        assert_eq!(paths(&l, "تقرير أمس"), ["d/تقرير.docx"]);
+        // Filters as typed go on narrowing.
+        assert_eq!(paths(&l, "صور أمس ext:png"), ["d/b.png"]);
+        assert_eq!(paths(&l, "ملفات أكبر من 100 ميجا size:<500mb"), ["d/mid.mkv"]);
+        // Small files, not the folders, whose size the index doesn't have.
+        assert!(paths(&l, "أصغر من 1 كيلو").iter().all(|p| p.starts_with("d/")));
+    }
+
+    /// «الأحدث» and «الأكبر» order, what programs write last.
+    #[test]
+    fn orders() {
+        let now = now_secs();
+        let l = disk(&[
+            ("d/تقرير 1.docx", 30, now - 300),
+            ("d/تقرير 2.docx", 10, now - 100),
+            ("d/التقرير.docx", 20, now - 200),
+            // Its letters in order, but not the word.
+            ("d/ت ق ر ي ر.docx", 99, now),
+            ("Users/me/AppData/x/تقرير.docx", 90, now - 1),
+            ("Windows/تقرير.docx", 80, now - 2),
+            // (Only under the drive is that Windows's own.)
+            ("d/Windows/تقرير 3.docx", 5, now - 400),
+            // A clock gone wrong.
+            ("d/تقرير 4.docx", 7, now + 900 * DAY),
+        ]);
+        let newest =
+            ["d/تقرير 2.docx", "d/التقرير.docx", "d/تقرير 1.docx", "d/Windows/تقرير 3.docx", "d/تقرير 4.docx", "Users/me/AppData/x/تقرير.docx"];
+        assert_eq!(paths(&l, "تقرير الأحدث")[..6], newest);
+        assert_eq!(paths(&l, "تقرير الأحدث limit:2"), newest[..2]);
+        let largest = paths(&l, "تقرير الأكبر");
+        assert_eq!(largest[..3], ["d/تقرير 1.docx", "d/التقرير.docx", "d/تقرير 2.docx"]);
+        assert_eq!(largest[5..], ["Users/me/AppData/x/تقرير.docx", "Windows/تقرير.docx"]);
+        // No name: all of them, and in a folder.
+        assert_eq!(paths(&l, "ملفات الأكبر")[0], "d/ت ق ر ي ر.docx");
+        assert_eq!(paths(&l, "in:C:/Users أكبر الملفات"), ["Users/me/AppData/x/تقرير.docx"]);
+        // A word misspelled is found as in any search.
+        assert_eq!(paths(&l, "تقررر الأحدث").is_empty(), paths(&l, "تقررر").is_empty());
+    }
+
+    /// A file named with those words is found, and first.
+    #[test]
+    fn everyday_words_in_names() {
+        let now = now_secs();
+        let l = disk(&[
+            ("d/صور أمس.zip", 1, 5),
+            ("d/x.jpg", 1, now - DAY),
+            ("d/كلمة امس.txt", 1, 5),
+            ("d/صور اليوم الوطني.txt", 1, 5),
+            ("d/new.jpg", 1, now),
+            ("d/القائمة الأحدث.txt", 1, 5),
+            ("d/القائمة.txt", 1, now),
+            ("صور/أمس.txt", 1, 5),
+        ]);
+        assert_eq!(paths(&l, "صور أمس")[0], "d/صور أمس.zip");
+        assert!(!paths(&l, "صور أمس").contains(&"صور/أمس.txt".to_string()));
+        assert_eq!(paths(&l, "صور اليوم"), ["d/صور اليوم الوطني.txt", "d/new.jpg"]);
+        assert_eq!(paths(&l, "القائمة الأحدث")[..2], ["d/القائمة الأحدث.txt", "d/القائمة.txt"]);
+        // Alone or in quotes, only a name.
+        assert_eq!(sorted(paths(&l, "أمس")), ["d/صور أمس.zip", "d/كلمة امس.txt", "صور/أمس.txt"]);
+        assert_eq!(paths(&l, "\"صور أمس\""), ["d/صور أمس.zip"]);
+        assert_eq!(paths(&l, "صور اليوم الوطني"), ["d/صور اليوم الوطني.txt"]);
+    }
+
+    /// Entries added since the index was built, too.
+    #[test]
+    fn everyday_arabic_overlay() {
+        let now = now_secs();
+        let mut l = disk(&[("d/a.jpg", 5, now - 50)]);
+        for (p, size, mtime) in [("/C:/d/b.jpg", 9, now - 10), ("/C:/d/صور الأحدث.txt", 1, 5), ("/C:/d/c.txt", 1, now)] {
+            l.put(p.as_bytes().to_vec(), crate::live::OEnt::new(p.as_bytes(), KIND_FILE, size, mtime));
+        }
+        assert_eq!(paths(&l, "صور الأحدث"), ["d/صور الأحدث.txt", "d/b.jpg", "d/a.jpg"]);
+        assert_eq!(paths(&l, "صور الأكبر"), ["d/صور الأحدث.txt", "d/b.jpg", "d/a.jpg"][1..]);
+    }
+
+    /// Searches with none of those words are read as before.
+    #[test]
+    fn plain_queries_untouched() {
+        for s in ["report", "صور العيد", "type:image mtime:<7d", "size:>1gb", "أمس", "تقرير *.pdf", "dupe:", "in:~\\Desktop صور"] {
+            let q = Query::parse(s, "/h").unwrap();
+            assert!(q.named.is_none() && q.sort.is_none() && !q.late, "{s}");
+        }
     }
 
     /// type:app takes symlinks as folders; kind:file after it means files.

@@ -54,7 +54,7 @@ pub fn list() -> Vec<App> {
 /// Indexes of the names `q` finds, best first: the words as typed, their
 /// other Arabic spellings (ة/ه, أ/ا...) and the other keyboard layout.
 pub fn rank(names: &[&str], q: &str) -> Vec<usize> {
-    let Ok(query) = crate::Query::parse(q, &crate::sys::home()) else { return Vec::new() };
+    let Ok(query) = crate::Query::parse_words(q, &crate::sys::home()) else { return Vec::new() };
     let mut forms = vec![query.tokens.clone()];
     forms.extend(query.alt.iter().cloned());
     if !query.layout.is_empty() {

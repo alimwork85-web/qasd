@@ -4,6 +4,26 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 ---
 
+## Next version (not released) / الإصدار القادم (لم يُنشر)
+
+### English
+
+**Search in everyday Arabic:** `صور أمس`, `pdf الشهر الماضي` or `أكبر من 500 ميجا` now work as they read: a type, a time (the day a file was last modified) and a size. End with `الأحدث` or `الأكبر` to sort by newest or largest. One word alone, or words in quotes, are still a file's name, and a file named with all the words, in that order, comes first.
+
+**Update:** unzip and run `install.cmd`.
+
+Developer / المطوّر: **Ali Alhumedi**
+
+### بالعربية
+
+**البحث بكلام عادي:** صار «صور أمس» و«pdf الشهر الماضي» و«أكبر من 500 ميجا» يُفهم كما يُقرأ: النوع والوقت (يوم آخر تعديل للملف) والحجم. واختم بـ«الأحدث» أو «الأكبر» لترتيب النتائج. والكلمة وحدها، أو ما بين علامتي تنصيص، تبقى اسم ملف، والملف الذي يحمل اسمه الكلمات كلها بترتيبها يظهر أولاً.
+
+**التحديث:** فكّ الضغط وشغّل `install.cmd`.
+
+المطوّر / الناشر: **Ali Alhumedi**
+
+---
+
 ## v0.13.1 — 2026-12-24
 
 ### English

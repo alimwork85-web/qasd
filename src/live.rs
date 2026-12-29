@@ -135,7 +135,7 @@ impl Live {
     }
 
     /// Put an entry in the overlay, stamping the prior it ranks with.
-    fn put(&mut self, path: Vec<u8>, mut e: OEnt) {
+    pub(crate) fn put(&mut self, path: Vec<u8>, mut e: OEnt) {
         let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
         e.prior = match self.priors.get(&path[..cut]) {
             Some(&p) => p,

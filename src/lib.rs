@@ -15,6 +15,7 @@ mod fsevents;
 pub mod index;
 pub mod live;
 pub mod mft;
+pub mod natural;
 pub mod pipe;
 pub mod programs;
 pub mod query;

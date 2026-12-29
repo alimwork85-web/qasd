@@ -285,8 +285,8 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             }
             x.ready(cx, &q)?;
             let path = |f: &Found| qasd::sys::bytes(&f.path);
-            // Boosts reorder a fixed window, whatever the page (not for `dupe:`, which groups by score).
-            let reranks = !q.dupes && (x.boost || x.near.is_some());
+            // Boosts reorder a fixed window, whatever the page (not for `dupe:`, which groups by score, nor in an order asked for).
+            let reranks = !q.dupes && q.sort.is_none() && (x.boost || x.near.is_some());
             let (limit, want) = (q.limit, if reranks { x.offset.saturating_add(q.limit).max(RERANK) } else { x.offset.saturating_add(q.limit) });
             let (mut found, cut) = if x.listed() {
                 let mut all = from_git(cx, &q, &x, want.saturating_add(1));
@@ -534,7 +534,7 @@ fn within(path: &[u8], dir: &[u8]) -> bool {
 /// A path as a hit, if it exists and the query matches it.
 fn found(q: &Query, path: &[u8]) -> Option<Found> {
     let (kind, size, mtime) = qasd::walk::stat(path)?;
-    let score = q.match_path(path, kind, size, mtime)?;
+    let score = q.rank_path(path, q.match_path(path, kind, size, mtime)?, size, mtime);
     Some(Found { path: qasd::sys::os(path), kind, size, mtime, score })
 }
 

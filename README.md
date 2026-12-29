@@ -125,6 +125,16 @@ qasd "git:modified in:~\Projects\app"     # git status filters
 - A word typed with the wrong keyboard layout still finds what you meant: `قثشيةث` finds `readme`, and `sghl` finds `سلام`.
 - A phrase with spaces goes in quotes, for example `"annual report"`.
 
+**Everyday Arabic:** a time, a size or an order at the end of a search is understood as such.
+
+| Type | To find |
+| --- | --- |
+| `صور أمس`, `ملفات اليوم`, `pdf الشهر الماضي` | A type or format last modified then. Also `هذا الأسبوع`, `الأسبوع الماضي`, `هذا الشهر`, `هذه السنة`, `السنة الماضية` |
+| `أكبر من 500 ميجا`, `فيديو أصغر من 1 جيجا` | By size |
+| `تقرير الأحدث`, `ملفات الأكبر` | Sorted by newest or largest |
+
+These words are names too: one word alone (`أمس`), words followed by more of a name (`صور اليوم الوطني`) and words in quotes (`"صور أمس"`) are only looked for in names. In any case, a file named with all the words, in that order, comes first.
+
 **Filters:**
 
 | Filter | Purpose |
@@ -316,6 +326,7 @@ Short version: open an issue for bugs and ideas, run `cargo fmt` and `cargo test
 - **Enter** وبقية المفاتيح تعمل دائماً على نتائج النص المكتوب الآن، فإن ضُغطت قبل وصولها انتظرتها.
 - **التمرير** بالعجلة أو لوحة اللمس أو الإصبع أو بسحب علامة التمرير، و**Home/End** لأول نتيجة وآخرها حين يكون المربع فارغاً.
 - بعد إزالة برنامج تظهر المجلدات التي تركها أعلى مربع البحث الفارغ وأعلى `app:`، ولا يُحذف منها شيء دون سؤالك.
+- **البحث بكلام عادي:** اكتب «صور أمس» أو «pdf الشهر الماضي» (حسب آخر تعديل) أو «أكبر من 500 ميجا»، وأضف «الأحدث» أو «الأكبر» في الآخر لترتيب النتائج، مثل «تقرير الأحدث». الكلمة وحدها («أمس») أو ما بين علامتي تنصيص («"صور أمس"») يُبحث عنها في الأسماء فقط، والملف الذي يحمل اسمه الكلمات كلها بترتيبها يظهر أولاً.
 - عندما يكون مربع البحث فارغاً تظهر عمليات البحث السابقة.
 - **حركة قصيرة وسريعة:** التحديد ينزلق بين النتائج، والقائمة تنساب عند التمرير، والنافذة تكبر وتصغر مع عدد النتائج، ولوحة المعاينة تنزلق من جانبها، ومجلدات «حجم المجلدات» تدخل من الجهة التي ذهبت إليها، والخريطة تكبر داخل المجلد الذي تفتحه، والصف المحذوف يتلاشى وتصعد الصفوف التي تحته، والنافذة تتلاشى حين تختفي.
 
@@ -327,6 +338,7 @@ Short version: open an issue for bugs and ideas, run `cargo fmt` and `cargo test
 qasd تقرير                          # بالاسم
 qasd "in:~\Desktop pdf"             # داخل مجلد محدد
 qasd "dupe: in:~\Pictures"         # الصور المكررة
+qasd "صور أمس"                      # صور عُدّلت أمس
 ```
 
 **التشغيل التلقائي:** `qasd install --login` يجعل الخدمة تعمل عند تسجيل الدخول. وإذا شغّلته من طرفية بصلاحيات المدير فستُفهرَس أيضاً المجلدات التي لا يقرؤها إلا المدير.

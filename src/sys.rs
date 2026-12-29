@@ -160,6 +160,39 @@ pub fn filetime_secs(lo: u32, hi: u32) -> u32 {
     (t / 10_000_000).saturating_sub(11_644_473_600).min(u32::MAX as u64) as u32
 }
 
+/// The (year, month, day) in local time at `secs`, unix.
+pub fn local_day(secs: u32) -> (u16, u16, u16) {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let t = (secs as u64 + 11_644_473_600) * 10_000_000;
+    let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc);
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            local = utc;
+        }
+    }
+    (local.wYear, local.wMonth, local.wDay)
+}
+
+/// The moment a local day begins, unix seconds.
+pub fn local_midnight(year: u16, month: u16, day: u16) -> u32 {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime};
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    (local.wYear, local.wMonth, local.wDay) = (year, month, day);
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    unsafe {
+        if TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc) == 0 {
+            utc = local;
+        }
+        SystemTimeToFileTime(&utc, &mut ft);
+    }
+    filetime_secs(ft.dwLowDateTime, ft.dwHighDateTime)
+}
+
 /// The user's home, internal (`/C:/Users/me`).
 pub fn home() -> String {
     let h = std::env::var_os("USERPROFILE").map(PathBuf::from).or_else(|| std::env::home_dir()).unwrap_or_else(|| PathBuf::from("C:\\"));
