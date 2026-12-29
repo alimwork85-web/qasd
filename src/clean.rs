@@ -128,7 +128,9 @@ fn guard() -> Guard {
 pub fn check(path: &str) -> Result<Way, String> {
     let long = long_name(path).ok_or_else(|| "لم يُعثر على المسار".to_string())?;
     let md = std::fs::symlink_metadata(&long).map_err(|_| "لم يُعثر على المسار".to_string())?;
-    check_in(&long, is_link(&md), &guard(), cache_root(&long))
+    // Only what points elsewhere is deleted as a link: a file kept by OneDrive is a reparse
+    // point too, but it is the file itself, so it goes to the bin.
+    check_in(&long, md.file_type().is_symlink(), &guard(), cache_root(&long))
 }
 
 fn check_in(path: &str, link: bool, g: &Guard, cache: Option<usize>) -> Result<Way, String> {
@@ -196,7 +198,8 @@ pub fn delete(path: &str, way: Way) -> Report {
     let mut r = Report::default();
     let p = std::path::Path::new(path);
     match way {
-        Way::Recycle => r.error = recycle(path).err(),
+        // Only ever to the bin: what can't go there stays where it is.
+        Way::Recycle => r.error = recycle_all(&[path.to_string()]).pop().and_then(|done| done.err()),
         Way::Link => {
             let gone = std::fs::symlink_metadata(p).and_then(|md| remove_link(p, &md));
             r.error = gone.err().map(|e| e.to_string());
@@ -207,7 +210,8 @@ pub fn delete(path: &str, way: Way) -> Report {
     r
 }
 
-/// To the Recycle Bin, as Explorer does (no dialogs of its own).
+/// To the Recycle Bin, as Explorer does (no dialogs of its own). Not used any more: Windows may
+/// delete for good what the bin can't take, without a word. `recycle_all` never does.
 pub fn recycle(path: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::*;
     let from: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
@@ -503,6 +507,7 @@ mod tests {
     #[test]
     fn what_is_not_there_does_not_go_to_the_bin() {
         let gone = std::env::temp_dir().join(format!("qasd-no-such-file-{}", std::process::id())).to_string_lossy().into_owned();
+        assert!(delete(&gone, Way::Recycle).error.is_some(), "one alone");
         assert!(recycle_all(&[gone]).iter().all(|r| r.is_err()));
         assert!(has_bin(&std::env::var("SystemRoot").unwrap()) && !has_bin(r"\\server\share\x"));
     }

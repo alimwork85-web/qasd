@@ -14,6 +14,8 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 **Choose several results:** Ctrl+click adds a result or takes it away, Shift+click takes every one up to it, and Shift with ↑, ↓, PgUp or PgDn does the same from the keyboard. Then drag them together, copy their paths (Ctrl+C, one on each line), or move them to the Recycle Bin (Delete, or the right-click menu). One question comes first, with how many they are, their size and what will stay. Nothing among several is ever deleted for good: what can't go to the Recycle Bin stays in its place, and Qasd says which and why. A plain click or an arrow goes back to one result.
 
+**Deleting one result is as safe as deleting several:** it goes to the Recycle Bin, or it stays in its place and Qasd says why. Before, a file on a drive with no Recycle Bin (such as a USB stick), or one too large for the bin, could be deleted for good without a word, and a file in a OneDrive folder could be taken for a link and deleted without going to the bin. Clearing a known cache is still permanent, and the question still says so.
+
 **Update:** unzip and run `install.cmd`.
 
 Developer / المطوّر: **Ali Alhumedi**
@@ -25,6 +27,8 @@ Developer / المطوّر: **Ali Alhumedi**
 **تنبيه امتلاء القرص:** إذا بقي في قرص داخلي أقل من 10 جيجابايت (أو أقل من عُشر القرص الصغير) يظهر إشعار واحد صامت، والنقر عليه يفتح عرض المساحة على ذلك القرص. ولا يتكرر حتى يعود في القرص 15 جيجابايت فارغة (مرة ونصف حدّه) ثم تقلّ من جديد. ولإيقافه انقر أيقونة «قصد» قرب الساعة بالزر الأيمن وأزل علامة «التنبيه عند امتلاء القرص». ولا تنبيه لذواكر USB وبطاقات الذاكرة ولا للأقراص المستثناة من الفهرس.
 
 **اختيار عدة نتائج:** النقر مع Ctrl يضيف نتيجة أو يزيلها، والنقر مع Shift يختار كل ما بينهما، وكذلك Shift مع ↑ و↓ وPgUp وPgDn من لوحة المفاتيح. ثم اسحبها معاً، أو انسخ مساراتها (Ctrl+C، كل مسار في سطر)، أو انقلها إلى سلة المحذوفات (Delete أو قائمة الزر الأيمن) بعد سؤال واحد يذكر عددها وحجمها وما لن يُنقل. ولا يُحذف شيء من المجموعة نهائياً: ما لا يمكن نقله إلى السلة يبقى في مكانه، ويخبرك «قصد» به وبالسبب. والنقر العادي أو السهم يعيدك إلى نتيجة واحدة.
+
+**حذف نتيجة واحدة صار آمناً كحذف المجموعة:** تُنقل إلى سلة المحذوفات، أو تبقى في مكانها ويخبرك «قصد» بالسبب. وكان الملف على قرص بلا سلة (كذاكرة USB) أو الأكبر من سعتها قد يُحذف نهائياً بلا تنبيه، وكان ملف في مجلد OneDrive قد يُعامل كأنه رابط فيُحذف دون المرور بالسلة. أما مسح الكاش المعروف فيبقى نهائياً كما كان، والسؤال قبله يقول ذلك.
 
 **التحديث:** فكّ الضغط وشغّل `install.cmd`.
 

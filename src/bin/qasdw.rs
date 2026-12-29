@@ -6067,14 +6067,24 @@ fn files_ar(n: u64) -> String {
     }
 }
 
+/// What is said when one result could not go to the Recycle Bin: it is still there, and why.
+fn stayed_text(name: &str, why: &str) -> String {
+    format!("لم يُنقل «{name}» إلى سلة المحذوفات\n\nبقي في مكانه: {why}")
+}
+
 /// Delete result `i`, after saying what, how big and where it goes.
-/// Protected places are refused (see qasd::clean); the work runs off the UI thread.
+/// Protected places are refused (see qasd::clean); what the Recycle Bin can't take stays where
+/// it is, never deleted for good instead. The work runs off the UI thread.
 fn delete_item(i: usize) {
     use qasd::clean::Way;
     let a = app();
     let Some(it) = a.items.get(i).filter(|it| !it.history && !it.app && !it.calc && it.setting.is_none() && !it.leftover) else { return };
     let (path, name, size) = (it.path.clone(), it.name.clone(), it.size);
     let way = match qasd::clean::check(&path) {
+        Ok(Way::Recycle) if !qasd::clean::has_bin(&path) => {
+            ask(&stayed_text(&name, "لا سلة محذوفات في قرصه"), MB_OK | MB_ICONINFORMATION);
+            return;
+        }
         Ok(way) => way,
         Err(why) => {
             ask(
@@ -6431,6 +6441,7 @@ fn on_deleted(d: Box<Deleted>) {
     let a = app();
     let r = &d.report;
     a.status = match (&r.error, d.way) {
+        (Some(e), Way::Recycle) => format!("بقي «{}» في مكانه: {e}", d.name),
         (Some(e), _) => e.clone(),
         (None, Way::Recycle) => format!("نُقل «{}» إلى سلة المحذوفات", d.name),
         (None, Way::Link) => "حُذف الرابط".into(),
@@ -6458,6 +6469,9 @@ fn on_deleted(d: Box<Deleted>) {
     usage_changed(map_before);
     layout();
     request_preview();
+    if let (Some(e), Way::Recycle) = (&r.error, d.way) {
+        ask(&stayed_text(&d.name, e), MB_OK | MB_ICONINFORMATION);
+    }
     if !r.skipped.is_empty() {
         let mut list: Vec<String> = r.skipped.iter().take(12).map(|s| ltr(s)).collect();
         if r.skipped.len() > 12 {
@@ -7444,6 +7458,11 @@ mod tests {
         assert_eq!(b[16..20], 1u32.to_le_bytes(), "wide");
         let names: Vec<u16> = b[20..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(String::from_utf16(&names).unwrap(), "C:\\أ\0D:\\b\0\0");
+    }
+
+    #[test]
+    fn one_that_stays_is_said_with_its_reason() {
+        assert_eq!(stayed_text("a.zip", "سبب"), "لم يُنقل «a.zip» إلى سلة المحذوفات\n\nبقي في مكانه: سبب");
     }
 
     #[test]
