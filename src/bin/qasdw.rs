@@ -12,6 +12,7 @@
 #![windows_subsystem = "windows"]
 
 use qasd::pipe::Conn;
+use qasd::space::Space;
 use qasd::sys;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -56,6 +57,8 @@ const WM_UNINSTALLED: u32 = WM_APP + 6;
 const WM_FRAME: u32 = WM_APP + 7;
 /// The first list of apps is ready.
 const WM_APPS: u32 = WM_APP + 8;
+/// The room on each drive (lparam: Box<Vec<Space>>).
+const WM_SPACE: u32 = WM_APP + 9;
 const TIMER_RETRY: usize = 1;
 /// Results are late: show that work is going on.
 const TIMER_BUSY: usize = 2;
@@ -70,6 +73,7 @@ const CMD_EXIT: usize = 101;
 const CMD_STARTUP: usize = 102;
 const CMD_SETTINGS: usize = 103;
 const CMD_RESET_POS: usize = 104;
+const CMD_LOW_SPACE: usize = 105;
 const VK_OEM_COMMA: u16 = 0xBC;
 const EM_SETCUEBANNER: u32 = 0x1501;
 /// WM_MOUSELEAVE (not in these bindings).
@@ -440,6 +444,9 @@ struct App {
     window_pos: Option<(i32, i32)>,
     /// How wide (96 DPI) the window was when it was put there.
     window_w: Option<i32>,
+    /// Drives told to be low on space, and what a click on the last notice opens (index form).
+    low_told: Vec<char>,
+    low_dir: String,
 }
 
 /// A finger on the results.
@@ -4180,6 +4187,106 @@ fn tray(add: bool) {
     unsafe { Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &nid) };
 }
 
+/// Reads the room on the drives now and then, on a thread of its own: a failing disk may take
+/// long to answer.
+fn space_watch(hwnd: usize) {
+    sys::priority_utility();
+    // (not among all that starts at sign-in)
+    std::thread::sleep(Duration::from_secs(60));
+    loop {
+        let p = Box::into_raw(Box::new(sys::fixed_space()));
+        if unsafe { PostMessageW(hwnd as HWND, WM_SPACE, 0, p as isize) } == 0 {
+            drop(unsafe { Box::from_raw(p) });
+        }
+        std::thread::sleep(Duration::from_secs(600));
+    }
+}
+
+/// Is drive `letter` in the index? One left out has nothing to show in disk usage.
+fn is_indexed(letter: char, cfg: &qasd::config::Config) -> bool {
+    let root = format!("/{letter}:").into_bytes();
+    (cfg.drives.is_empty() || cfg.drives.contains(&letter)) && !cfg.skip.iter().any(|s| sys::from_user(s) == root)
+}
+
+/// The drives already told, kept apart from the settings: a restart doesn't tell them again.
+fn low_told_file() -> PathBuf {
+    data_dir().join("low_drives.txt")
+}
+
+fn low_told_read() -> Vec<char> {
+    std::fs::read_to_string(low_told_file()).unwrap_or_default().chars().filter(char::is_ascii_uppercase).collect()
+}
+
+fn low_told_save() {
+    let _ = std::fs::write(low_told_file(), app().low_told.iter().collect::<String>());
+}
+
+/// The room on the drives, just read: a notice for those that became low.
+fn on_space(drives: Vec<Space>) {
+    let a = app();
+    let cfg = qasd::config::Config::load();
+    if !cfg.low_space {
+        return;
+    }
+    let drives: Vec<Space> = drives.into_iter().filter(|d| is_indexed(d.letter, &cfg)).collect();
+    let before = a.low_told.clone();
+    let low = qasd::space::due(&drives, &mut a.low_told);
+    if !low.is_empty() {
+        let (title, text) = low_words(&low);
+        // (no tray icon to show it from now: at the next look)
+        if tray_notice(&title, &text) {
+            a.low_told.extend(low.iter().map(|d| d.letter));
+            a.low_dir = if let [d] = &low[..] { format!("/{}:", d.letter) } else { "/".into() };
+        }
+    }
+    if a.low_told != before {
+        low_told_save();
+    }
+}
+
+/// The notice's title and text.
+fn low_words(low: &[Space]) -> (String, String) {
+    let left = |d: &Space| format!("بقي {} من {}", ltr(&human_size(d.free)), ltr(&human_size(d.total)));
+    if let [d] = low {
+        return (format!("المساحة تقل في القرص {}", d.letter), format!("{}. انقر لترى ما يشغل المساحة.", left(d)));
+    }
+    let lines: String = low.iter().map(|d| format!("القرص {}: {}\n", d.letter, left(d))).collect();
+    ("المساحة تقل في أكثر من قرص".into(), format!("{lines}انقر لترى ما يشغل المساحة."))
+}
+
+/// A silent Windows notification from the tray icon. False if it was not taken.
+fn tray_notice(title: &str, text: &str) -> bool {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = app().hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND;
+    let (title, text) = (w(title), w(text));
+    nid.szInfoTitle[..title.len().min(63)].copy_from_slice(&title[..title.len().min(63)]);
+    nid.szInfo[..text.len().min(255)].copy_from_slice(&text[..text.len().min(255)]);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
+}
+
+/// The notice was clicked: what takes the space on that drive.
+fn open_low_space() {
+    show();
+    let a = app();
+    a.usage_hist = None;
+    a.usage_back.clear();
+    a.usage_fwd.clear();
+    open_usage(a.low_dir.clone());
+}
+
+/// Turned on again, it starts afresh: a drive that is still low is told.
+fn toggle_low_space() {
+    let mut cfg = qasd::config::Config::load();
+    cfg.low_space = !cfg.low_space;
+    let _ = cfg.save();
+    app().low_told.clear();
+    low_told_save();
+}
+
 fn startup_key() -> (Vec<u16>, Vec<u16>) {
     (w(r"Software\Microsoft\Windows\CurrentVersion\Run"), w("Qasd"))
 }
@@ -4230,10 +4337,12 @@ fn tray_menu() {
         let m = CreatePopupMenu();
         let open_label = w(&format!("فتح البحث\t{}", a.hotkey_label));
         let start = w("التشغيل مع ويندوز");
+        let low = w("التنبيه عند امتلاء القرص");
         let settings = w("الإعدادات…");
         let exit = w("خروج");
         AppendMenuW(m, MF_STRING, CMD_SHOW, open_label.as_ptr());
         AppendMenuW(m, MF_STRING | if starts_with_windows() { MF_CHECKED } else { 0 }, CMD_STARTUP, start.as_ptr());
+        AppendMenuW(m, MF_STRING | if qasd::config::Config::load().low_space { MF_CHECKED } else { 0 }, CMD_LOW_SPACE, low.as_ptr());
         AppendMenuW(m, MF_STRING, CMD_SETTINGS, settings.as_ptr());
         if a.window_pos.is_some() {
             let reset = w("إعادة النافذة للمنتصف");
@@ -4249,6 +4358,7 @@ fn tray_menu() {
         match cmd as usize {
             CMD_SHOW => show(),
             CMD_STARTUP => set_startup(!starts_with_windows()),
+            CMD_LOW_SPACE => toggle_low_space(),
             CMD_SETTINGS => open_settings(),
             CMD_RESET_POS => reset_window_pos(),
             CMD_EXIT => {
@@ -5184,6 +5294,7 @@ mod settings_win {
             window_pos: a.window_pos,
             window_w: a.window_w,
             map: a.map_on,
+            low_space: qasd::config::Config::load().low_space,
         };
         if let Err(e) = cfg.save() {
             with(|s| {
@@ -6355,6 +6466,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_deleted(unsafe { Box::from_raw(lp as *mut Deleted) });
             0
         }
+        WM_SPACE => {
+            on_space(*unsafe { Box::from_raw(lp as *mut Vec<Space>) });
+            0
+        }
         WM_UNINSTALLED => {
             on_uninstalled(unsafe { Box::from_raw(lp as *mut Uninstalled) });
             0
@@ -6428,6 +6543,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TRAY => {
             match (lp & 0xFFFF) as u32 {
                 WM_LBUTTONUP => show(),
+                NIN_BALLOONUSERCLICK => open_low_space(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(),
                 _ => {}
             }
@@ -6624,11 +6740,16 @@ fn main() {
         preview_anim: None,
         window_pos: cfg.window_pos,
         window_w: cfg.window_w,
+        low_told: low_told_read(),
+        low_dir: "/".into(),
     });
     APP.store(Box::into_raw(app), Ordering::Relaxed);
     unsafe { SendMessageW(edit, WM_SETFONT, crate::app().fonts.input as usize, 1) };
     set_theme();
     tray(true);
+    if test_name().is_none() {
+        std::thread::spawn(move || space_watch(hw));
+    }
     // Warm the daemon (and its index) now, not on the first keystroke.
     let _ = crate::app().jobs.send(Job::Warm);
 
@@ -6865,6 +6986,27 @@ mod tests {
         assert_eq!(mix(0x000000, 0xFFFFFF, 1.0), 0xFFFFFF);
         assert_eq!(mix(0x102030, 0x304050, 0.5), 0x203040);
         assert_eq!(mix(0xFF0000, 0x0000FF, 2.0), 0x0000FF, "never past the end");
+    }
+
+    #[test]
+    fn a_low_space_notice_names_its_drives_and_fits() {
+        let at = |letter, free: u64, total: u64| Space { letter, free: free << 30, total: total << 30 };
+        let (title, text) = low_words(&[at('C', 8, 476)]);
+        assert_eq!(title, "المساحة تقل في القرص C");
+        assert_eq!(text, format!("بقي {} من {}. انقر لترى ما يشغل المساحة.", ltr("8.0 GB"), ltr("476 GB")));
+        let (title, text) = low_words(&[at('C', 8, 476), at('D', 1, 931), at('E', 2, 931), at('F', 3, 931)]);
+        assert!(title.encode_utf16().count() < 64 && text.encode_utf16().count() < 256, "Windows cuts what is longer");
+        assert!(text.contains("القرص C") && text.contains("القرص F"));
+    }
+
+    #[test]
+    fn a_drive_out_of_the_index_has_no_notice() {
+        let mut cfg = qasd::config::Config::default();
+        assert!(is_indexed('C', &cfg) && is_indexed('D', &cfg));
+        cfg.skip = vec![r"D:\".into(), r"C:\VMs".into()];
+        assert!(is_indexed('C', &cfg) && !is_indexed('D', &cfg));
+        cfg.drives = vec!['D', 'E'];
+        assert!(!is_indexed('C', &cfg) && is_indexed('E', &cfg));
     }
 
     #[test]

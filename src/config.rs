@@ -25,6 +25,8 @@ pub struct Config {
     pub window_w: Option<i32>,
     /// Show the map in the disk usage view.
     pub map: bool,
+    /// Tell when a drive is low on space.
+    pub low_space: bool,
 }
 
 impl Default for Config {
@@ -38,6 +40,7 @@ impl Default for Config {
             window_pos: None,
             window_w: None,
             map: true,
+            low_space: true,
         }
     }
 }
@@ -69,6 +72,7 @@ impl Config {
             match k {
                 "preview" => cfg.preview = v != "0",
                 "map" => cfg.map = v != "0",
+                "low_space" => cfg.low_space = v != "0",
                 "window_w" => cfg.window_w = v.parse().ok().filter(|w| (200..=4000).contains(w)),
                 "removable" => cfg.removable = v != "0",
                 "drives" => {
@@ -120,8 +124,8 @@ impl Config {
             None => String::new(),
         };
         let body = format!(
-            "preview={}\nmap={}\ndrives={drives_str}\nremovable={}\nskip={skip_str}\nhotkey={hotkey}\n{pos_line}",
-            self.preview as u8, self.map as u8, self.removable as u8
+            "preview={}\nmap={}\nlow_space={}\ndrives={drives_str}\nremovable={}\nskip={skip_str}\nhotkey={hotkey}\n{pos_line}",
+            self.preview as u8, self.map as u8, self.low_space as u8, self.removable as u8
         );
         std::fs::write(path, body)
     }
@@ -269,6 +273,7 @@ mod tests {
         assert_eq!(legacy.hotkey, "Alt+Q");
         assert_eq!(legacy.window_pos, None);
         assert_eq!((legacy.window_w, legacy.map), (None, true));
+        assert!(legacy.low_space);
 
         let cfg = Config {
             preview: false,
@@ -279,6 +284,7 @@ mod tests {
             window_pos: Some((-1200, 150)),
             window_w: Some(1080),
             map: false,
+            low_space: false,
         };
         cfg.save_to(&p).unwrap();
         let loaded = Config::load_from(&p);
@@ -289,6 +295,7 @@ mod tests {
         assert_eq!(loaded.hotkey, "Ctrl+Space");
         assert_eq!(loaded.window_pos, Some((-1200, 150)));
         assert_eq!((loaded.window_w, loaded.map), (Some(1080), false));
+        assert!(!loaded.low_space);
 
         std::fs::write(&p, "window_pos=bad\n").unwrap();
         assert_eq!(Config::load_from(&p).window_pos, None);

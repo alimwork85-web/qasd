@@ -20,6 +20,7 @@ pub mod pipe;
 pub mod programs;
 pub mod query;
 pub mod settings;
+pub mod space;
 pub mod sys;
 pub mod treemap;
 pub mod usn;

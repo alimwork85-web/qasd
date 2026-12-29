@@ -97,6 +97,7 @@ Press **Alt+Q** anywhere. A search box opens over whatever you are doing, and re
 - Draggable window that remembers its position (right-click an empty area or the tray icon to reset to center) and stays clamped inside the monitor's work area across multi-monitor DPI setups.
 - Files you open rank higher in future searches.
 - The app lives in the system tray. Right-click the tray icon to start with Windows or quit.
+- When an internal drive runs low (under 10 GB free, or under a tenth of a small drive), one silent notification says so. Click it to see what takes the space on that drive. It is not repeated until the drive has room again, and the tray icon's menu turns it off.
 - It is plain Win32, so it opens instantly and uses a few MB of memory.
 - It follows the system's light or dark theme and DPI settings. Menus, confirmations and the tray icon follow it too.
 - Enter and the other keys always act on the results of what is typed now: pressed before they arrive, they wait for them.
@@ -344,6 +345,8 @@ qasd "صور أمس"                      # صور عُدّلت أمس
 **التشغيل التلقائي:** `qasd install --login` يجعل الخدمة تعمل عند تسجيل الدخول. وإذا شغّلته من طرفية بصلاحيات المدير فستُفهرَس أيضاً المجلدات التي لا يقرؤها إلا المدير.
 
 **الأقراص الخارجية:** تُفهرس أسماء الملفات على الأقراص الثابتة وعلى أقراص USB وبطاقات الذاكرة تلقائياً. القرص المتصل يُفهرس خلال ثانية، والمفصول يختفي من النتائج.
+
+**تنبيه امتلاء القرص:** إذا بقي في قرص داخلي أقل من 10 جيجابايت (أو أقل من عُشر القرص الصغير) يظهر إشعار واحد صامت، والنقر عليه يفتح عرض المساحة على ذلك القرص. ولا يتكرر حتى يتسع القرص من جديد، ويوقَف من قائمة أيقونة «قصد» قرب الساعة.
 
 ---
 

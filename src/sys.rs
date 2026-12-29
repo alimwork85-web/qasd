@@ -326,6 +326,26 @@ pub fn list_drives() -> Vec<DriveInfo> {
     out
 }
 
+/// The room on each fixed drive (not USB sticks or cards, which are often kept full).
+pub fn fixed_space() -> Vec<crate::space::Space> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in (0..26u8).filter(|i| mask & (1 << i) != 0) {
+        let letter = (b'A' + i) as char;
+        let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+        let (mut free, mut total) = (0u64, 0u64);
+        // (a locked or failing drive gives no answer: left out)
+        if unsafe {
+            GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED && GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) != 0
+        } {
+            out.push(crate::space::Space { letter, free, total });
+        }
+    }
+    out
+}
+
 /// Drives to index, as internal roots (`/C:`): fixed ones (internal disks,
 /// most USB hard drives) and removable ones with media in them (USB sticks,
 /// memory cards). Not network shares or optical discs. `QASD_DRIVES=C,D`

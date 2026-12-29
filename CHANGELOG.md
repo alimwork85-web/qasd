@@ -10,6 +10,8 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 **Search in everyday Arabic:** `صور أمس`, `pdf الشهر الماضي` or `أكبر من 500 ميجا` now work as they read: a type, a time (the day a file was last modified) and a size. End with `الأحدث` or `الأكبر` to sort by newest or largest. One word alone, or words in quotes, are still a file's name, and a file named with all the words, in that order, comes first.
 
+**Low disk space notice:** when an internal drive has less than 10 GB free (or less than a tenth of a small drive), Qasd shows one silent notification, and a click on it opens disk usage for that drive. It is not repeated until the drive has 15 GB free again (half as much again as its limit) and then runs low once more. To turn it off, right-click the tray icon and clear `التنبيه عند امتلاء القرص`. USB sticks, memory cards and drives left out of the index have no notice.
+
 **Update:** unzip and run `install.cmd`.
 
 Developer / المطوّر: **Ali Alhumedi**
@@ -17,6 +19,8 @@ Developer / المطوّر: **Ali Alhumedi**
 ### بالعربية
 
 **البحث بكلام عادي:** صار «صور أمس» و«pdf الشهر الماضي» و«أكبر من 500 ميجا» يُفهم كما يُقرأ: النوع والوقت (يوم آخر تعديل للملف) والحجم. واختم بـ«الأحدث» أو «الأكبر» لترتيب النتائج. والكلمة وحدها، أو ما بين علامتي تنصيص، تبقى اسم ملف، والملف الذي يحمل اسمه الكلمات كلها بترتيبها يظهر أولاً.
+
+**تنبيه امتلاء القرص:** إذا بقي في قرص داخلي أقل من 10 جيجابايت (أو أقل من عُشر القرص الصغير) يظهر إشعار واحد صامت، والنقر عليه يفتح عرض المساحة على ذلك القرص. ولا يتكرر حتى يعود في القرص 15 جيجابايت فارغة (مرة ونصف حدّه) ثم تقلّ من جديد. ولإيقافه انقر أيقونة «قصد» قرب الساعة بالزر الأيمن وأزل علامة «التنبيه عند امتلاء القرص». ولا تنبيه لذواكر USB وبطاقات الذاكرة ولا للأقراص المستثناة من الفهرس.
 
 **التحديث:** فكّ الضغط وشغّل `install.cmd`.
 
