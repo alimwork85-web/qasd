@@ -27,7 +27,8 @@ usage:
   qasd install [--login]     copy qasd and the search window to %LOCALAPPDATA%\\Qasd\\bin,
                              add it to PATH, start the window (Alt+Q) with Windows;
                              --login also starts the daemon at sign-in
-                             as administrator (asks once, UAC), to index every folder from the MFT
+                             as administrator (asks once, UAC), to index every folder from the MFT,
+                             from a copy of its own in Program Files\\Qasd
   qasd uninstall             remove the sign-in task and the window's start with Windows (keeps the index)
   qasd bench <query...>      time a query in-process against the saved index
 
@@ -189,6 +190,50 @@ fn bench(qs: &str) {
 
 fn bin_dir() -> PathBuf {
     data_dir().join("bin")
+}
+
+/// Where the sign-in task's own copy of the program is: `Program Files\Qasd`,
+/// which only administrators can write to. The task runs as administrator, so
+/// it must never run a file from `bin_dir`, which any program can replace.
+/// Asked of Windows, not of %ProgramFiles%: any program can set a variable.
+fn protected_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    unsafe {
+        let ok = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) == 0;
+        let dir = (ok && !p.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len))).join("Qasd")
+        });
+        CoTaskMemFree(p.cast());
+        dir
+    }
+}
+
+/// What the sign-in task runs, from its own copy in `dir`. Through
+/// qasdw.exe, which opens no console window; it starts the daemon beside it
+/// hidden and exits (so the task's 72-hour limit never ends it).
+fn task_command(dir: &std::path::Path, has_window: bool) -> String {
+    if has_window { format!("\"{}\" --daemon", dir.join("qasdw.exe").display()) } else { format!("\"{}\" serve", dir.join("qasd.exe").display()) }
+}
+
+/// Remove the sign-in task's copy (needs an administrator): only the files
+/// `install` put there, then the folder if nothing else is in it. Gone?
+fn remove_protected(dir: &std::path::Path) -> bool {
+    // The daemon was ended just now: its file can stay in use for a moment.
+    for _ in 0..20 {
+        for f in ["qasd.exe", "qasdw.exe", "qasd.new", "qasdw.new"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        let _ = std::fs::remove_dir(dir);
+        if !dir.join("qasd.exe").exists() && !dir.join("qasdw.exe").exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 
 /// Run a program quietly; did it succeed?
@@ -361,9 +406,17 @@ fn install(login: bool) {
     if login && sys::elevated() {
         // At sign-in, with the highest rights: every folder is indexed (from
         // the MFT), and no UAC prompt shows each time.
-        // Through qasdw.exe, which opens no console window; it starts the
-        // daemon hidden and exits (so the task's 72-hour limit never ends it).
-        let tr = if has_window { format!("\"{}\" --daemon", win.display()) } else { format!("\"{}\" serve", bin.display()) };
+        // The old task goes first: up to 0.13.1 it ran the copy in `bin_dir`,
+        // and it must not stay if a step below fails.
+        run_quiet("schtasks", &["/Delete", "/F", "/TN", TASK]);
+        let safe = protected_dir().unwrap_or_else(|| die("cannot find the Program Files folder"));
+        std::fs::create_dir_all(&safe).unwrap_or_else(|e| die(&format!("create {}: {e}", safe.display())));
+        put(&exe, &safe.join("qasd.exe"));
+        let safe_win = safe.join("qasdw.exe");
+        if win_src.exists() {
+            put(&win_src, &safe_win);
+        }
+        let tr = task_command(&safe, safe_win.exists());
         let args = ["/Create", "/F", "/TN", TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", &tr];
         if !run_quiet("schtasks", &args) {
             die("schtasks /Create failed");
@@ -415,7 +468,8 @@ fn shortcuts(win: Option<&std::path::Path>) {
 fn uninstall(purge: bool) {
     // The sign-in task and the daemon it started belong to the administrator
     // side: ask for it (UAC) to remove them.
-    if task_exists() && !sys::elevated() && rerun_elevated(if purge { "uninstall --purge" } else { "uninstall" }) {
+    let safe = protected_dir().filter(|d| d.exists());
+    if (task_exists() || safe.is_some()) && !sys::elevated() && rerun_elevated(if purge { "uninstall --purge" } else { "uninstall" }) {
         return;
     }
     run_quiet("schtasks", &["/End", "/TN", TASK]);
@@ -423,6 +477,11 @@ fn uninstall(purge: bool) {
     run_quiet("reg", &["delete", RUN_KEY, "/v", "Qasd", "/f"]);
     run_quiet("taskkill", &["/F", "/IM", "qasdw.exe"]);
     let _ = server::stop(&data_dir());
+    if let Some(d) = safe
+        && !remove_protected(&d)
+    {
+        println!("could not remove {}: run this again as administrator", d.display());
+    }
     if !purge {
         let what = if removed { format!("the sign-in task \"{TASK}\" and ") } else { String::new() };
         println!("removed {what}the search window's start with Windows; index kept in {}", data_dir().display());
@@ -445,4 +504,46 @@ fn uninstall(purge: bool) {
 fn die(msg: &str) -> ! {
     eprintln!("qasd: {msg}");
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sign-in task runs as administrator: what it runs is in Program
+    /// Files whatever the variables say, never in the user's own folders.
+    #[test]
+    fn task_runs_the_protected_copy() {
+        let dir = protected_dir().unwrap();
+        assert!(dir.is_absolute() && dir.ends_with("Qasd"));
+        assert!(!dir.starts_with(sys::os(home().as_bytes())) && !dir.starts_with(data_dir()));
+        assert_eq!(task_command(&dir, true), format!("\"{}\\qasdw.exe\" --daemon", dir.display()));
+        assert_eq!(task_command(&dir, false), format!("\"{}\\qasd.exe\" serve", dir.display()));
+        // Tests run one process, so a child says what a changed variable does.
+        if std::env::var_os("QASD_TEST_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["task_runs_the_protected_copy", "--nocapture"])
+                .env("QASD_TEST_CHILD", "1")
+                .env("ProgramFiles", std::env::temp_dir())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success() && said.contains(&format!("dir={}", dir.display())), "{said}");
+        } else {
+            println!("dir={}", dir.display());
+        }
+    }
+
+    /// Only its own files go; anything else in the folder stays.
+    #[test]
+    fn remove_protected_takes_only_its_files() {
+        let d = std::env::temp_dir().join(format!("qasd-protected-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["qasd.exe", "qasdw.exe", "other.txt"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        assert!(remove_protected(&d) && d.join("other.txt").exists());
+        std::fs::remove_file(d.join("other.txt")).unwrap();
+        assert!(remove_protected(&d) && !d.exists());
+    }
 }

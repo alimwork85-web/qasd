@@ -198,6 +198,8 @@ To index everything without a UAC prompt at every start, run this once. It asks 
 qasd install --login
 ```
 
+The task runs a copy of its own in `Program Files\Qasd`. Only administrators can change that folder, so no other program can replace the file that runs as administrator.
+
 Folders that were refused while Qasd ran as a normal user are rescanned the first time it runs as administrator.
 
 The change journal (restart catch-up and overflow recovery) works with or without administrator rights.
@@ -344,7 +346,7 @@ qasd "dupe: in:~\Pictures"         # الصور المكررة
 qasd "صور أمس"                      # صور عُدّلت أمس
 ```
 
-**التشغيل التلقائي:** `qasd install --login` يجعل الخدمة تعمل عند تسجيل الدخول. وإذا شغّلته من طرفية بصلاحيات المدير فستُفهرَس أيضاً المجلدات التي لا يقرؤها إلا المدير.
+**التشغيل التلقائي:** `qasd install --login` يجعل الخدمة تعمل عند تسجيل الدخول. وإذا شغّلته من طرفية بصلاحيات المدير فستُفهرَس أيضاً المجلدات التي لا يقرؤها إلا المدير. وتشغّل مهمة الدخول نسخة خاصة بها في `Program Files\Qasd` لا يغيّرها إلا المدير، فلا يستطيع برنامج آخر استبدال الملف الذي يعمل بصلاحيته.
 
 **الأقراص الخارجية:** تُفهرس أسماء الملفات على الأقراص الثابتة وعلى أقراص USB وبطاقات الذاكرة تلقائياً. القرص المتصل يُفهرس خلال ثانية، والمفصول يختفي من النتائج.
 

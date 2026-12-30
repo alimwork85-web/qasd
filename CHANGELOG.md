@@ -16,7 +16,9 @@ Qasd — by **Ali Alhumedi**. Built on [fsearch](https://github.com/noahdunnagan
 
 **Deleting one result is as safe as deleting several:** it goes to the Recycle Bin, or it stays in its place and Qasd says why. Before, a file on a drive with no Recycle Bin (such as a USB stick), or one too large for the bin, could be deleted for good without a word, and a file in a OneDrive folder could be taken for a link and deleted without going to the bin. Clearing a known cache is still permanent, and the question still says so.
 
-**Update:** unzip and run `install.cmd`.
+**The administrator copy is out of reach of other programs:** the sign-in task ran Qasd as administrator from a folder in your account, where any program could replace its file and so get administrator rights at the next sign-in. The task now runs a copy of its own in `Program Files\Qasd`, which only administrators can change. The rest stays where it was, and an update asks for administrator rights once, as before. `qasd uninstall` removes that copy too.
+
+**Update:** unzip and run `install.cmd`, and accept the administrator question: until you do, the old sign-in task stays as it was.
 
 Developer / المطوّر: **Ali Alhumedi**
 
@@ -30,7 +32,9 @@ Developer / المطوّر: **Ali Alhumedi**
 
 **حذف نتيجة واحدة صار آمناً كحذف المجموعة:** تُنقل إلى سلة المحذوفات، أو تبقى في مكانها ويخبرك «قصد» بالسبب. وكان الملف على قرص بلا سلة (كذاكرة USB) أو الأكبر من سعتها قد يُحذف نهائياً بلا تنبيه، وكان ملف في مجلد OneDrive قد يُعامل كأنه رابط فيُحذف دون المرور بالسلة. أما مسح الكاش المعروف فيبقى نهائياً كما كان، والسؤال قبله يقول ذلك.
 
-**التحديث:** فكّ الضغط وشغّل `install.cmd`.
+**نسخة المسؤول صارت بعيدة عن البرامج الأخرى:** كانت مهمة الدخول تشغّل «قصد» بصلاحية المسؤول من مجلد داخل حسابك، فيستطيع أي برنامج أن يستبدل ملفه ويأخذ صلاحية المسؤول عند الدخول التالي. صارت المهمة تشغّل نسخة خاصة بها في `Program Files\Qasd` لا يغيّرها إلا المسؤول. ويبقى كل ما عداها في مكانه، ويطلب التحديث صلاحية المسؤول مرة واحدة كما كان. ويزيل `qasd uninstall` هذه النسخة أيضاً.
+
+**التحديث:** فكّ الضغط وشغّل `install.cmd` ووافق على طلب صلاحية المسؤول، فإلى أن توافق تبقى مهمة الدخول القديمة كما هي.
 
 المطوّر / الناشر: **Ali Alhumedi**
 
